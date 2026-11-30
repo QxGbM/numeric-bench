@@ -74,10 +74,10 @@ public:
 
 template <class T>
 static void runBenchmark(long long Nbody, long long leaf_size, double eps) {
-  runHssBenchmark<DenseMatrixCustom<T>>(Nbody, leaf_size,
+  runHssBenchmark<DenseMatrixCustom<T>>("HSS Hyacin", Nbody, leaf_size,
     [eps](DenseMatrixCustom<T>& matrix) { matrix.eps = eps; },
     [eps](const DenseMatrixCustom<T>&) {
-      std::cout << " HSS Hyacin Matvec Target accuracy: " << eps << std::endl;
+      hss_report::field("SVD tolerance", eps);
     });
 }
 

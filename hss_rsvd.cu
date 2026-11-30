@@ -96,7 +96,7 @@ public:
 
 template <class T>
 static void runBenchmark(long long Nbody, long long leaf_size, int rank_leaves, int oversampling, int power_iters, double alpha) {
-  runHssBenchmark<DenseMatrixCustom<T>>(Nbody, leaf_size,
+  runHssBenchmark<DenseMatrixCustom<T>>("HSS cuSOLVER RSVD", Nbody, leaf_size,
     [=](DenseMatrixCustom<T>& matrix) {
       matrix.K = rank_leaves;
       matrix.oversampling = oversampling;
@@ -104,9 +104,11 @@ static void runBenchmark(long long Nbody, long long leaf_size, int rank_leaves, 
       matrix.alpha = alpha;
     },
     [=](const DenseMatrixCustom<T>& matrix) {
-      std::cout << " HSS RSVD Leaf rank: " << rank_leaves << " Final rank parameter: " << matrix.K << std::endl;
-      std::cout << " HSS RSVD Oversampling: " << oversampling << " Power iterations: " << power_iters
-                << " Alpha: " << alpha << std::endl;
+      hss_report::field("Leaf rank", rank_leaves);
+      hss_report::field("Final rank parameter", matrix.K);
+      hss_report::field("Oversampling", oversampling);
+      hss_report::field("Power iterations", power_iters);
+      hss_report::field("Alpha", alpha);
     });
 }
 

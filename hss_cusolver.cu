@@ -2,10 +2,10 @@
 
 template <class T>
 static void runBenchmark(long long Nbody, long long leaf_size, double eps) {
-  runHssBenchmark<DenseMatrix<T>>(Nbody, leaf_size,
+  runHssBenchmark<DenseMatrix<T>>("HSS cuSOLVER GESVD", Nbody, leaf_size,
     [eps](DenseMatrix<T>& matrix) { matrix.eps = eps; },
     [eps](const DenseMatrix<T>&) {
-      std::cout << " HSS  Matvec Target accuracy: " << eps << std::endl;
+      hss_report::field("SVD tolerance", eps);
     });
 }
 

@@ -178,7 +178,7 @@ communication segment; its throughput is for the whole problem.
 
 # BLR construction benchmarks
 
-`blr_cusolver.app` and `blr_hyacin.app` build a complex FP64 BLR matrix from
+`blr_cusolver.app` and `blr_hyacin.app` build a real or complex FP64 BLR matrix from
 the same distributed dense Helmholtz matrix. They compare the BLR matvec with
 the blocked dense result and report construction time and storage. Both keep
 diagonal tiles dense and use dense storage whenever low-rank factors would
@@ -189,7 +189,8 @@ Compressed tiles store factors `U` and `V` and apply them as `U*V^H`.
 CUDA_VISIBLE_DEVICES=0,1 mpiexec -n 2 ./build/blr_hyacin.app N=2048 leaf_size=256 eps=1e-10 data=Z
 ```
 
-The defaults are `N=2048`, `leaf_size=256`, `eps=1e-10`, and `data=Z`.
+The defaults are `N=2048`, `leaf_size=512`, `eps=1e-10`, and `data=Z`.
+Use `data=D` for real FP64, which uses the real part of the Helmholtz kernel.
 The positional form `N leaf_size eps` is also supported. The Hyacin benchmark
 computes a right basis for each local off-diagonal tile and forms the compact
 left factor as `A*V`.
@@ -217,7 +218,7 @@ original positional forms also work, with `data` passed as a named argument.
 before HSS construction. The reported error compares the HSS and dense
 matvec results for one deterministic random right-hand side.
 
-`HSS scalars stored` compares the total lengths of the `U`, `V`, `A`, and
+For HSS, `Scalars stored` compares the total lengths of the `U`, `V`, `A`, and
 `C` vectors across all levels and active MPI ranks with the dense matrix's
 `N*N` entries. Replicas count once per rank that stores them. Each entry
 counts as one scalar of the selected real or complex type.

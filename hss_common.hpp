@@ -37,6 +37,35 @@
 #include <thrust/system/cuda/execution_policy.h>
 
 // Status checks must remain active in Release builds as well.
+namespace hss_report {
+
+template <class... Values>
+static inline void field(std::string_view label, const Values&... values) {
+  std::cout << std::left << std::setw(22) << label << std::right << ": ";
+  (std::cout << ... << values) << '\n';
+}
+
+static inline void problem(std::string_view benchmark, int ranks, long long order, long long leafSize, char data) {
+  field("Benchmark", benchmark);
+  field("MPI ranks", ranks);
+  field("Matrix order", order);
+  field("Leaf size", leafSize);
+  field("Data", data);
+}
+
+static inline void results(unsigned long long stored, unsigned long long dense, double error,
+                    double constructionTime, double compressedMatvecTime, double denseMatvecTime) {
+  std::ostringstream storagePercent;
+  storagePercent << std::fixed << std::setprecision(2) << 100. * stored / dense;
+  field("Scalars stored", stored, " / ", dense, " (", storagePercent.str(), "%)");
+  field("Matvec relative err", error);
+  field("Construction time (s)", constructionTime);
+  field("Compressed matvec (s)", compressedMatvecTime);
+  field("Dense matvec (s)", denseMatvecTime);
+}
+
+}  // namespace hss_report
+
 template <class Status>
 static inline void checkHssStatus(Status status, Status success, const char* call, const char* file, int line) {
   if (status != success)
@@ -1189,7 +1218,7 @@ static inline ncclComm_t bootstrapNccl(MPI_Comm world) {
 
 
 template <class T>
-static void parseHssValue(std::string_view text, T& value) {
+static inline void parseHssValue(std::string_view text, T& value) {
   const std::string input(text);
   size_t consumed = 0;
   if constexpr (std::is_same_v<T, double>) {
@@ -1204,7 +1233,7 @@ static void parseHssValue(std::string_view text, T& value) {
 }
 
 template <class... T>
-static char parseHssArguments(int argc, char* argv[], std::pair<std::string_view, T&>... options) {
+static inline char parseHssArguments(int argc, char* argv[], std::pair<std::string_view, T&>... options) {
   char precision = 'Z';
   size_t positional = 0;
   for (int i = 1; i < argc; ++i) {
@@ -1231,12 +1260,13 @@ static char parseHssArguments(int argc, char* argv[], std::pair<std::string_view
 }
 
 template <class T>
-static auto hssOption(std::string_view name, T& value) {
+static inline auto hssOption(std::string_view name, T& value) {
   return std::pair<std::string_view, T&>(name, value);
 }
 
 template <class Matrix, class Configure, class Report>
-static void runHssBenchmark(long long Nbody, long long leaf_size, Configure configure, Report report) {
+static inline void runHssBenchmark(std::string_view benchmark, long long Nbody, long long leaf_size,
+                            Configure configure, Report report) {
   using T = typename Matrix::Scalar;
   if (Nbody <= 0 || leaf_size <= 0)
     throw std::invalid_argument("Require positive matrix and leaf sizes");
@@ -1348,18 +1378,9 @@ static void runHssBenchmark(long long Nbody, long long leaf_size, Configure conf
     int mpi_size = 1;
     MPI_Comm_size(world, &mpi_size);
     const auto denseScalars = static_cast<unsigned long long>(Nbody) * Nbody;
-    std::ostringstream storagePercent;
-    storagePercent << std::fixed << std::setprecision(2) << 100. * storedScalars / denseScalars;
-    std::cout << "Active MPI processes: " << mpi_size << std::endl;
-    std::cout << "Matrix Order: " << Nbody << " Leaf-size: " << leaf_size
-              << " Data: " << (hssComplex<T> ? 'Z' : 'D') << std::endl;
+    hss_report::problem(benchmark, mpi_size, Nbody, leaf_size, hssComplex<T> ? 'Z' : 'D');
     report(denseA);
-    std::cout << "HSS scalars stored: " << storedScalars << " / "
-              << denseScalars << " (" << storagePercent.str() << "%)" << std::endl;
-    std::cout << "Construct Err: " << cerr << std::endl;
-    std::cout << " HSS  Construct Time: " << h2_construct_time << std::endl;
-    std::cout << " HSS  Matvec Time: " << matvec_time << std::endl;
-    std::cout << "Dense Matvec Time: " << refmatvec_time << std::endl;
+    hss_report::results(storedScalars, denseScalars, cerr, h2_construct_time, matvec_time, refmatvec_time);
   }
 
   matA.free_all_comms();
