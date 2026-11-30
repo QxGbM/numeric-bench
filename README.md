@@ -195,6 +195,13 @@ The positional form `N leaf_size eps` is also supported. The Hyacin benchmark
 computes a right basis for each local off-diagonal tile and forms the compact
 left factor as `A*V`.
 
+`blr_rsvd.app` uses cuSOLVER GESVDR in either precision. It accepts
+`K` (rank cap, default 200), `oversampling` (default 0), and `piters`
+(default 0). The per-tile rank also respects the cuSOLVER sketch size limit
+and the dense storage break-even point. The benchmark estimates the relative
+Frobenius tail from the input norm and retained singular values. Tiles whose
+estimated tail exceeds `eps` stay dense. Accepted tiles store `U*Σ` and `V`.
+
 # HSS construction benchmark
 
 `hss_cusolver.app` constructs a real or complex FP64 HSS representation from a distributed

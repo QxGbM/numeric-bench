@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <functional>
 #include <iomanip>
+#include <initializer_list>
 #include <iostream>
 #include <sstream>
 #include <iterator>
@@ -27,6 +28,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace blr_report {
@@ -152,13 +154,20 @@ static inline void tileGemv(cublasHandle_t blas, bool adjoint, int rows, int col
 }
 
 template <class T>
-struct SvdWorkspace {
+struct SvdValues {
   using DeviceScalar = BlrDeviceScalar<T>;
-  thrust::device_vector<DeviceScalar> vh, work, diagonal;
-  thrust::device_vector<double> singularValues;
-  thrust::device_vector<int> info;
-  std::vector<double> singularValuesHost, tails;
+  thrust::device_vector<double> device;
+  std::vector<double> host;
+  thrust::device_vector<DeviceScalar> diagonal;
   std::vector<T> diagonalHost;
+};
+
+template <class T>
+struct SvdWorkspace {
+  thrust::device_vector<BlrDeviceScalar<T>> vh, work;
+  thrust::device_vector<int> info;
+  SvdValues<T> singularValues;
+  std::vector<double> tails;
 
   SvdWorkspace() : info(1) {}
 };
@@ -175,9 +184,9 @@ static inline void factorizeSvd(cusolverDnHandle_t solver, int m, int n, BlrDevi
 
   scratch.vh.resize(static_cast<size_t>(n) * n);
   scratch.work.resize(lwork);
-  scratch.singularValues.resize(n);
-  scratch.singularValuesHost.resize(n);
-  auto* s = deviceData(scratch.singularValues);
+  scratch.singularValues.device.resize(n);
+  scratch.singularValues.host.resize(n);
+  auto* s = deviceData(scratch.singularValues.device);
   auto* vh = deviceData(scratch.vh);
   auto* work = deviceData(scratch.work);
   auto* infoDevice = deviceData(scratch.info);
@@ -190,25 +199,24 @@ static inline void factorizeSvd(cusolverDnHandle_t solver, int m, int n, BlrDevi
 
   int info;
   checkCuda(cudaMemcpyAsync(&info, infoDevice, sizeof(info), cudaMemcpyDeviceToHost, stream));
-  copyToHost(scratch.singularValuesHost.data(), s, n * sizeof(double), stream);
+  copyToHost(scratch.singularValues.host.data(), s, n * sizeof(double), stream);
   if (info != 0)
     throw std::runtime_error("cuSOLVER GESVD returned info " + std::to_string(info));
 }
 
 template <class T>
 static inline void scaleSvdColumns(cublasHandle_t blas, int rows, int rank, const BlrDeviceScalar<T>* input,
-                                   BlrDeviceScalar<T>* output, SvdWorkspace<T>& scratch, cudaStream_t stream) {
+                                   BlrDeviceScalar<T>* output, SvdValues<T>& values, cudaStream_t stream) {
   if constexpr (blrComplex<T>) {
-    const auto& values = scratch.singularValuesHost;
-    scratch.diagonalHost.assign(values.begin(), values.begin() + rank);
-    scratch.diagonal.resize(rank);
-    auto* diagonal = deviceData(scratch.diagonal);
-    checkCuda(cudaMemcpyAsync(diagonal, scratch.diagonalHost.data(), rank * sizeof(BlrDeviceScalar<T>),
+    values.diagonalHost.assign(values.host.begin(), values.host.begin() + rank);
+    values.diagonal.resize(rank);
+    auto* diagonal = deviceData(values.diagonal);
+    checkCuda(cudaMemcpyAsync(diagonal, values.diagonalHost.data(), rank * sizeof(BlrDeviceScalar<T>),
                               cudaMemcpyHostToDevice, stream));
     checkBlas(cublasZdgmm(blas, CUBLAS_SIDE_RIGHT, rows, rank, input, rows, diagonal, 1, output, rows));
   } else {
     checkBlas(cublasDdgmm(blas, CUBLAS_SIDE_RIGHT, rows, rank, input, rows,
-                          deviceData(scratch.singularValues), 1, output, rows));
+                          deviceData(values.device), 1, output, rows));
   }
 }
 
@@ -252,6 +260,7 @@ public:
   // Consumes the dense tile storage after building the BLR matrix.
   virtual BLR<T> toBLR(const std::vector<long long>& leafOffsets, long long firstCell, double tolerance);
   virtual ~BlockedDense() = default;
+  void reportOptions() const {}
 
 protected:
   // The first callback fits a tile; the second stores factors only if they save space.
@@ -406,7 +415,7 @@ BLR<T> BlockedDense<T>::toBLR(const std::vector<long long>& leafOffsets, long lo
         copyRectangle(input, rows, tile, tile_rows, rows, cols, cudaMemcpyDeviceToDevice, stream);
       factorizeSvd(solver, std::max(rows, cols), fullRank, input, scratch, stream);
 
-      const auto& singularValues = scratch.singularValuesHost;
+      const auto& singularValues = scratch.singularValues.host;
       const double scale = singularValues.front();
       int rank = 0;
       if (scale > 0.) {
@@ -431,10 +440,10 @@ BLR<T> BlockedDense<T>::toBLR(const std::vector<long long>& leafOffsets, long lo
       if (rows < cols) {
         // A^H = U_w S V_w^H, so the BLR factors for A are V_w S and U_w.
         adjointBlock(blas, vh, rank, rows, fullRank, left, rows);
-        scaleSvdColumns(blas, rows, rank, left, left, scratch, stream);
+        scaleSvdColumns(blas, rows, rank, left, left, scratch.singularValues, stream);
         copyDevice(right, input, static_cast<std::size_t>(cols) * rank, stream);
       } else {
-        scaleSvdColumns(blas, rows, rank, input, left, scratch, stream);
+        scaleSvdColumns(blas, rows, rank, input, left, scratch.singularValues, stream);
         adjointBlock(blas, vh, rank, cols, fullRank, right, cols);
       }
     });
@@ -632,7 +641,8 @@ struct BlrOptions {
   char data = 'Z';
 };
 
-static inline BlrOptions parseBlrArguments(int argc, char* argv[]) {
+static inline BlrOptions parseBlrArguments(int argc, char* argv[],
+                                          std::initializer_list<std::pair<std::string_view, int&>> extra = {}) {
   BlrOptions options;
   const std::array<std::string_view, 3> keys{"N", "leaf_size", "eps"};
   std::size_t positional = 0;
@@ -652,15 +662,20 @@ static inline BlrOptions parseBlrArguments(int argc, char* argv[]) {
       options.data = value.front();
       continue;
     } else {
-      throw std::invalid_argument("Unknown BLR argument: " + std::string(arg));
+      const auto match = std::find_if(extra.begin(), extra.end(),
+        [key](const auto& option) { return key == option.first; });
+      if (match == extra.end())
+        throw std::invalid_argument("Unknown BLR argument: " + std::string(arg));
+      match->second = std::stoi(value, &consumed);
     }
     if (consumed != value.size()) throw std::invalid_argument("Invalid numeric argument: " + value);
   }
   return options;
 }
 
-template <class Matrix>
-static inline bool runBlrBenchmark(const BlrOptions& options, std::string_view benchmark) {
+template <class Matrix, class... BackendArgs>
+static inline bool runBlrBenchmark(const BlrOptions& options, std::string_view benchmark,
+                                   const BackendArgs&... backendArgs) {
   using T = typename Matrix::Scalar;
   const long long Nbody = options.n;
   long long leaf_size = options.leafSize;
@@ -744,7 +759,7 @@ static inline bool runBlrBenchmark(const BlrOptions& options, std::string_view b
 
   std::vector<T> blockedY(localRowCount), blrY(localRowCount);
 
-  Matrix blockedA(tileRows, tileCols, localCellCount, Nleaf, blas.get(), solver.get(), stream.get());
+  Matrix blockedA(tileRows, tileCols, localCellCount, Nleaf, blas.get(), solver.get(), stream.get(), backendArgs...);
   auto* tile = deviceData(blockedA.A);
   std::vector<T> hostTile(blockedA.tileSize());
   for (long long i = localCellBegin; i < localCellEnd; ++i) {
@@ -797,6 +812,7 @@ static inline bool runBlrBenchmark(const BlrOptions& options, std::string_view b
     const long long denseScalars = Nbody * Nbody;
     blr_report::problem(benchmark, mpi_size, Nbody, leaf_size, options.data);
     blr_report::field("SVD tolerance", tolerance);
+    blockedA.reportOptions();
     blr_report::field("Leaf cells", Nleaf);
     blr_report::field("Leaf cells per rank", cellsPerRank, '-', cellsPerRank + (remainder != 0));
     blr_report::field("Compressed tiles", stats[0], " / ", Nleaf * Nleaf);
