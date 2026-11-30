@@ -1100,87 +1100,70 @@ public:
   }
 };
 
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
+using Point = std::array<double, 3>;
 
-static inline void mesh_sphere(double* bodies, long long nbodies) {
+static inline void mesh_sphere(Point* bodies, long long nbodies) {
   const double phi = 2.39996322972865332223; // golden angle in radians
-  const double rx = 1., ry = 1., rz = 1., dn = 2. / double((nbodies - int64_t(1)) ?: int64_t(1));
+  const double step = 2. / std::max(1LL, nbodies - 1);
   for (int64_t i = 0; i < nbodies; ++i) {
     double di = double(i);
-    double x = 1. - (di * dn);  // x goes from -r to r.
+    double x = 1. - (di * step);  // x goes from -r to r.
     double radius = std::sqrt(1. - std::min(1., x * x)); // radius at x
-    bodies[i * 3] = x * rx;
-    bodies[i * 3 + 1] = radius * std::cos(di * phi) * ry;
-    bodies[i * 3 + 2] = radius * std::sin(di * phi) * rz;
+    bodies[i] = {x, radius * std::cos(di * phi), radius * std::sin(di * phi)};
   }
 }
 
 template <class T, class Evaluate>
-static inline void fillHelmholtzBlock(long long m, long long n, const double* bi, const double* bj,
+static inline void fillHelmholtzBlock(long long m, long long n, const Point* bi, const Point* bj,
                                      T* Aij, Evaluate evaluate) {
   for (long long j = 0; j < n; ++j)
     for (long long i = 0; i < m; ++i) {
-      const double distance = std::hypot(bi[3*i] - bj[3*j], bi[3*i+1] - bj[3*j+1], bi[3*i+2] - bj[3*j+2]);
+      const double distance = std::hypot(bi[i][0] - bj[j][0], bi[i][1] - bj[j][1], bi[i][2] - bj[j][2]);
       Aij[i + j*m] = evaluate(distance);
     }
 }
 
 static inline void gen_matrix(const Helmholtz3D& eval, long long m, long long n,
-                              const double* bi, const double* bj, std::complex<double>* Aij) {
+                              const Point* bi, const Point* bj, std::complex<double>* Aij) {
   fillHelmholtzBlock(m, n, bi, bj, Aij, eval);
 }
 
 static inline void gen_matrix(const Helmholtz3D& eval, long long m, long long n,
-                              const double* bi, const double* bj, double* Aij) {
+                              const Point* bi, const Point* bj, double* Aij) {
   fillHelmholtzBlock(m, n, bi, bj, Aij, [&](double distance) {
     return distance == 0. ? eval.singularity : -std::cos(eval.k * distance) / distance;
   });
 }
 
-static inline void buildBinaryTree(Cell* cells, double* bodies, long long nbodies, long long levels) {
-  cells[0].N[0] = 0;
-  cells[0].N[1] = nbodies;
-  auto get_bounds = [=](double* bodies, long long nbodies, double R[]) {
-    const std::array<double, 3>* bodies3 = (const std::array<double, 3>*)(&bodies[0]);
-    const std::array<double, 3>* bodies3_end = (const std::array<double, 3>*)(&bodies[nbodies * 3]);
-    double Xmin[3], Xmax[3];
-    for (int i = 0; i < 3; i++) {
-      auto minmax = std::minmax_element(bodies3, bodies3_end,
-        [=](const std::array<double, 3>& x, const std::array<double, 3>& y) { return x[i] < y[i]; });
-      Xmin[i] = (*minmax.first)[i]; Xmax[i] = (*minmax.second)[i];
-    }
-    std::transform(Xmin, &Xmin[3], Xmax, R, [](double min, double max) { return (min == max && min == 0.) ? 0. : ((max - min) * 0.5 + 1.e-8); });
-  };
-  get_bounds(bodies, nbodies, cells[0].R.data());
+static inline void cellBounds(const Point* begin, const Point* end, Point& radii) {
+  for (int axis = 0; axis < 3; ++axis) {
+    const auto bounds = std::minmax_element(begin, end,
+      [axis](const Point& a, const Point& b) { return a[axis] < b[axis]; });
+    const double min = (*bounds.first)[axis];
+    const double max = (*bounds.second)[axis];
+    radii[axis] = (min == 0. && max == 0.) ? 0. : (max - min) * 0.5 + 1.e-8;
+  }
+}
 
-  long long nleaf = 1ll << levels;
-  for (long long i = 0; i < nleaf - 1; i++) {
-    Cell& ci = cells[i];
-    long long sdim = std::distance(ci.R.begin(), std::max_element(ci.R.begin(), ci.R.end()));
-    long long i_begin = ci.N[0];
-    long long i_end = ci.N[1];
+static inline void buildBinaryTree(Cell* cells, Point* bodies, long long nbodies, long long levels) {
+  cells[0].N = {0, nbodies};
+  cellBounds(bodies, bodies + nbodies, cells[0].R);
 
-    std::array<double, 3>* bodies3 = reinterpret_cast<std::array<double, 3>*>(&bodies[i_begin * 3]);
-    std::array<double, 3>* bodies3_end = reinterpret_cast<std::array<double, 3>*>(&bodies[i_end * 3]);
-    std::sort(bodies3, bodies3_end,
-      [=](std::array<double, 3>& i, std::array<double, 3>& j) { return i[sdim] < j[sdim]; });
+  const long long firstLeaf = (1LL << levels) - 1;
+  for (long long i = 0; i < firstLeaf; ++i) {
+    Cell& cell = cells[i];
+    const auto axis = std::max_element(cell.R.begin(), cell.R.end()) - cell.R.begin();
+    const auto [begin, end] = cell.N;
+    std::sort(bodies + begin, bodies + end,
+      [axis](const Point& a, const Point& b) { return a[axis] < b[axis]; });
 
-    long long len = (i << 1) + 1;
-    Cell& c0 = cells[len];
-    Cell& c1 = cells[len + 1];
-    ci.Child[0] = len;
-    ci.Child[1] = len + 2;
-
-    long long loc = i_begin + (i_end - i_begin) / 2;
-    c0.N[0] = i_begin;
-    c0.N[1] = loc;
-    c1.N[0] = loc;
-    c1.N[1] = i_end;
-
-    get_bounds(&bodies[i_begin * 3], loc - i_begin, c0.R.data());
-    get_bounds(&bodies[loc * 3], i_end - loc, c1.R.data());
+    const long long mid = begin + (end - begin) / 2;
+    const long long left = 2 * i + 1;
+    cell.Child = {left, left + 2};
+    cells[left].N = {begin, mid};
+    cells[left + 1].N = {mid, end};
+    cellBounds(bodies + begin, bodies + mid, cells[left].R);
+    cellBounds(bodies + mid, bodies + end, cells[left + 1].R);
   }
 }
 
@@ -1272,7 +1255,9 @@ static inline void runHssBenchmark(std::string_view benchmark, long long Nbody, 
     throw std::invalid_argument("Require positive matrix and leaf sizes");
 
   leaf_size = Nbody < leaf_size ? Nbody : leaf_size;
-  long long levels = (long long)std::log2((double)Nbody / leaf_size);
+  long long levels = 0;
+  for (long long count = Nbody / leaf_size; count > 1; count /= 2)
+    ++levels;
   long long Nleaf = (long long)1 << levels;
   long long ncells = Nleaf + Nleaf - 1;
 
@@ -1310,12 +1295,12 @@ static inline void runHssBenchmark(std::string_view benchmark, long long Nbody, 
   if (cusolverDnSetStream(solver.get(), stream.get()) != CUSOLVER_STATUS_SUCCESS)
     throw std::runtime_error("Could not set the cuSOLVER stream");
 
-  std::vector<double> body(Nbody * 3);
+  std::vector<Point> body(Nbody);
   std::vector<T> Xbody(Nbody);
   std::vector<Cell> cell(ncells);
 
-  mesh_sphere(&body[0], Nbody);
-  buildBinaryTree(&cell[0], &body[0], Nbody, levels);
+  mesh_sphere(body.data(), Nbody);
+  buildBinaryTree(cell.data(), body.data(), Nbody, levels);
 
   std::mt19937_64 gen;
   std::uniform_real_distribution<double> uniform_dist(0., 1.);
@@ -1323,11 +1308,6 @@ static inline void runHssBenchmark(std::string_view benchmark, long long Nbody, 
     if constexpr (hssComplex<T>) return T(uniform_dist(gen), uniform_dist(gen));
     else return uniform_dist(gen);
   });
-
-  /*cell.erase(cell.begin() + 1, cell.begin() + Nleaf - 1);
-  cell[0].Child[0] = 1; cell[0].Child[1] = Nleaf + 1;
-  ncells = Nleaf + 1;
-  levels = 1;*/
 
   HSS<T> matA(cell, levels, world, ncclWorld);
   const ncclComm_t leafNcclPrime = matA.ncclPrime(levels), leafNcclSub = matA.ncclSub(levels);
@@ -1337,37 +1317,38 @@ static inline void runHssBenchmark(std::string_view benchmark, long long Nbody, 
 
   Helmholtz3D eval(4., 1.E0);
   Matrix denseA(lenX, Nbody, leafNcclPrime, leafNcclSub, blas.get(), solver.get(), stream.get());
-  for (long long i = matA.local_bodies.first; i < matA.local_bodies.second; i += 512ll)
+  for (long long i = matA.local_bodies.first; i < matA.local_bodies.second; i += 512ll) {
     for (long long j = 0; j < Nbody; j += 512ll) {
       long long rows = std::min(matA.local_bodies.second - i, 512ll);
       long long cols = std::min(Nbody - j, 512ll);
       std::vector<T> A(rows * cols);
-      gen_matrix(eval, rows, cols, &body[3ll * i], &body[3 * j], &A[0]);
-      denseA.AijSetBlock(rows, cols, i, j, &A[0], rows);
+      gen_matrix(eval, rows, cols, body.data() + i, body.data() + j, A.data());
+      denseA.AijSetBlock(rows, cols, i, j, A.data(), rows);
+    }
   }
 
   DenseMatrix<T> denseX(lenX, 1, leafNcclPrime, leafNcclSub, blas.get(), solver.get(), stream.get());
   denseX.AijSetBlock(lenX, 1, matA.local_bodies.first, 0, &Xbody[matA.local_bodies.first], Nbody);
-  double refmatvec_time = MPI_Wtime();
+  double denseMatvecTime = MPI_Wtime();
   denseX.matVecA(denseA, &X2[0], leafNcclPrime, leafNcclSub);
-  refmatvec_time = MPI_Wtime() - refmatvec_time;
+  denseMatvecTime = MPI_Wtime() - denseMatvecTime;
 
   MPI_Barrier(world);
-  double h2_construct_time = MPI_Wtime();
+  double constructionTime = MPI_Wtime();
   configure(denseA);
   matA.evalMatVecA(denseA, cell.data());
 
   MPI_Barrier(world);
-  h2_construct_time = MPI_Wtime() - h2_construct_time;
+  constructionTime = MPI_Wtime() - constructionTime;
 
   std::copy(&Xbody[matA.local_bodies.first], &Xbody[matA.local_bodies.second], &X1[0]);
   MPI_Barrier(world);
-  double matvec_time = MPI_Wtime();
+  double compressedMatvecTime = MPI_Wtime();
   matA.matVecMul(&X1[0]);
 
   MPI_Barrier(world);
-  matvec_time = MPI_Wtime() - matvec_time;
-  double cerr = matA.solveRelErr(&X1[0], &X2[0]);
+  compressedMatvecTime = MPI_Wtime() - compressedMatvecTime;
+  const double matvecError = matA.solveRelErr(&X1[0], &X2[0]);
 
   unsigned long long localScalars = 0, storedScalars = 0;
   for (const auto& level : matA.A)
@@ -1380,7 +1361,7 @@ static inline void runHssBenchmark(std::string_view benchmark, long long Nbody, 
     const auto denseScalars = static_cast<unsigned long long>(Nbody) * Nbody;
     hss_report::problem(benchmark, mpi_size, Nbody, leaf_size, hssComplex<T> ? 'Z' : 'D');
     report(denseA);
-    hss_report::results(storedScalars, denseScalars, cerr, h2_construct_time, matvec_time, refmatvec_time);
+    hss_report::results(storedScalars, denseScalars, matvecError, constructionTime, compressedMatvecTime, denseMatvecTime);
   }
 
   matA.free_all_comms();

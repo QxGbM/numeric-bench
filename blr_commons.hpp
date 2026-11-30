@@ -22,7 +22,6 @@
 #include <iterator>
 #include <limits>
 #include <memory>
-#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -86,6 +85,18 @@ static inline int checkedInt(long long n) {
   if (n < 0 || n > std::numeric_limits<int>::max())
     throw std::overflow_error("Dense matrix dimension exceeds the library's int range");
   return static_cast<int>(n);
+}
+
+// Compare the estimated Frobenius tail against the original tile norm.
+static inline bool rsvdMeetsTolerance(double norm, const double* singularValues, int rank, double eps) {
+  long double captured = 0.;
+  for (int i = 0; i < rank; ++i) {
+    const double s = singularValues[i];
+    if (!std::isfinite(s) || s < 0.) throw std::runtime_error("Invalid RSVD singular value");
+    const long double scaled = static_cast<long double>(s) / norm;
+    captured += scaled * scaled;
+  }
+  return std::sqrt(std::max(0.L, 1.L - captured)) <= eps;
 }
 
 static inline void checkCuda(cudaError_t status) {
@@ -449,61 +460,17 @@ BLR<T> BlockedDense<T>::toBLR(const std::vector<long long>& leafOffsets, long lo
     });
 }
 
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
-
 struct Cell {
   std::array<long long, 2> N{};
   std::array<double, 3> R{};
 };
 
-class MatrixAccessor {
-public:
-  virtual std::complex<double> operator()(double d) const = 0;
-};
-
-class Laplace3D : public MatrixAccessor {
-public:
-  double singularity;
-  Laplace3D (double s) : singularity(1. / s) {}
-  std::complex<double> operator()(double d) const override {
-    if (d == 0.)
-      return std::complex<double>(singularity, 0.);
-    else
-      return std::complex<double>(-1. / d, 0.);
-  }
-};
-
-class Yukawa3D : public MatrixAccessor {
-public:
-  double singularity, alpha;
-  Yukawa3D (double s, double a) : singularity(1. / s), alpha(a) {}
-  std::complex<double> operator()(double d) const override {
-    if (d == 0.)
-      return std::complex<double>(singularity, 0.);
-    else
-      return std::complex<double>(std::exp(-alpha * d) / d, 0.);
-  }
-};
-
-class Gaussian : public MatrixAccessor {
-public:
-  double alpha;
-  Gaussian (double a) : alpha(a) {}
-  std::complex<double> operator()(double d) const override {
-    if (d == 0.)
-      return std::complex<double>(1.0001, 0.);
-    return std::complex<double>(std::exp(- alpha * d * d), 0.);
-  }
-};
-
-class Helmholtz3D : public MatrixAccessor {
+class Helmholtz3D {
 public:
   double k;
   double singularity;
   Helmholtz3D(double wave_number, double s) : k(wave_number), singularity(1. / s) {}
-  std::complex<double> operator()(double d) const override {
+  std::complex<double> operator()(double d) const {
     if (d == 0.)
       return std::complex<double>(singularity, 0.);
     else
@@ -511,113 +478,69 @@ public:
   }
 };
 
-[[maybe_unused]] static inline void uniform_unit_cube(double* bodies, long long nbodies, long long dim) {
-  long long side = std::ceil(std::pow(nbodies, 1. / dim));
-  long long lens[3] = { dim > 0 ? side : 1, dim > 1 ? side : 1, dim > 2 ? side : 1 };
-  double step = 1. / side;
+using Point = std::array<double, 3>;
 
-  for (long long i = 0; i < lens[0]; ++i)
-    for (long long j = 0; j < lens[1]; ++j)
-       for (long long k = 0; k < lens[2]; ++k) {
-    long long x = k + lens[2] * (j + lens[1] * i);
-    if (x < nbodies) {
-      bodies[x * 3] = i * step;
-      bodies[x * 3 + 1] = j * step;
-      bodies[x * 3 + 2] = k * step;
-    }
+static inline void mesh_sphere(Point* bodies, long long nbodies) {
+  const double phi = 2.39996322972865332223; // golden angle in radians
+  const double step = 2. / std::max(1LL, nbodies - 1);
+  for (int64_t i = 0; i < nbodies; ++i) {
+    double di = double(i);
+    double x = 1. - (di * step);  // x goes from -r to r.
+    double radius = std::sqrt(1. - std::min(1., x * x)); // radius at x
+    bodies[i] = {x, radius * std::cos(di * phi), radius * std::sin(di * phi)};
   }
 }
 
-[[maybe_unused]] static inline void uniform_unit_cube_rnd(double* bodies, long long nbodies, long long dim,
-                                                        unsigned long long seed) {
-  std::mt19937_64 gen(seed);
-  std::uniform_real_distribution<double> uniform_dist(0., 1.);
+template <class T, class Evaluate>
+static inline void fillHelmholtzBlock(long long m, long long n, const Point* bi, const Point* bj,
+                                     T* Aij, Evaluate evaluate) {
+  for (long long j = 0; j < n; ++j)
+    for (long long i = 0; i < m; ++i) {
+      const double distance = std::hypot(bi[i][0] - bj[j][0], bi[i][1] - bj[j][1], bi[i][2] - bj[j][2]);
+      Aij[i + j*m] = evaluate(distance);
+    }
+}
 
-  std::array<double, 3>* b3 = reinterpret_cast<std::array<double, 3>*>(bodies);
-  std::array<double, 3>* b3_end = reinterpret_cast<std::array<double, 3>*>(&bodies[3 * nbodies]);
-  std::for_each(b3, b3_end, [&](std::array<double, 3>& body) {
-    for (int i = 0; i < 3; i++)
-      body[i] = i < dim ? uniform_dist(gen) : 0.;
+static inline void gen_matrix(const Helmholtz3D& eval, long long m, long long n,
+                              const Point* bi, const Point* bj, std::complex<double>* Aij) {
+  fillHelmholtzBlock(m, n, bi, bj, Aij, eval);
+}
+
+static inline void gen_matrix(const Helmholtz3D& eval, long long m, long long n,
+                              const Point* bi, const Point* bj, double* Aij) {
+  fillHelmholtzBlock(m, n, bi, bj, Aij, [&](double distance) {
+    return distance == 0. ? eval.singularity : -std::cos(eval.k * distance) / distance;
   });
 }
 
-static inline void mesh_sphere(double* bodies, long long nbodies) {
-  const double phi = M_PI * (3. - std::sqrt(5.));  // golden angle in radians
-
-  for (long long i = 0; i < nbodies; ++i) {
-    const double y = nbodies == 1 ? 1. : 1. - 2. * ((double)i / (double)(nbodies - 1));
-
-    // Note: setting constant radius = 1 will produce a cylindrical shape
-    const double radius = std::sqrt(1. - y * y);  // radius at y
-    const double theta = (double)i * phi;
-
-    const double x = radius * std::cos(theta);
-    const double z = radius * std::sin(theta);
-    bodies[i * 3] = x;
-    bodies[i * 3 + 1] = y;
-    bodies[i * 3 + 2] = z;
+static inline void cellBounds(const Point* begin, const Point* end, Point& radii) {
+  for (int axis = 0; axis < 3; ++axis) {
+    const auto bounds = std::minmax_element(begin, end,
+      [axis](const Point& a, const Point& b) { return a[axis] < b[axis]; });
+    const double min = (*bounds.first)[axis];
+    const double max = (*bounds.second)[axis];
+    radii[axis] = (min == 0. && max == 0.) ? 0. : (max - min) * 0.5 + 1.e-8;
   }
 }
 
-template <class T>
-static inline void gen_matrix(const MatrixAccessor& eval, long long m, long long n,
-                              const double* bi, const double* bj, T Aij[]) {
-  const std::array<double, 3>* bi3 = reinterpret_cast<const std::array<double, 3>*>(bi);
-  const std::array<double, 3>* bi3_end = reinterpret_cast<const std::array<double, 3>*>(&bi[3 * m]);
-  const std::array<double, 3>* bj3 = reinterpret_cast<const std::array<double, 3>*>(bj);
-  const std::array<double, 3>* bj3_end = reinterpret_cast<const std::array<double, 3>*>(&bj[3 * n]);
+static inline void buildBinaryTree(Cell* cells, Point* bodies, long long nbodies, long long levels) {
+  cells[0].N = {0, nbodies};
+  cellBounds(bodies, bodies + nbodies, cells[0].R);
 
-  std::for_each(bj3, bj3_end, [&](const std::array<double, 3>& j) -> void {
-    long long ix = std::distance(bj3, &j);
-    std::for_each(bi3, bi3_end, [&](const std::array<double, 3>& i) -> void {
-      long long iy = std::distance(bi3, &i);
-      std::array<double, 3> d({ i[0] - j[0], i[1] - j[1], i[2] - j[2] });
-      double d_nrm = std::sqrt(std::inner_product(d.begin(), d.end(), d.begin(), 0.));
-      if constexpr (blrComplex<T>) Aij[iy + ix * m] = eval(d_nrm);
-      else Aij[iy + ix * m] = eval(d_nrm).real();
-    });
-  });
-}
+  const long long firstLeaf = (1LL << levels) - 1;
+  for (long long i = 0; i < firstLeaf; ++i) {
+    Cell& cell = cells[i];
+    const auto axis = std::max_element(cell.R.begin(), cell.R.end()) - cell.R.begin();
+    const auto [begin, end] = cell.N;
+    std::sort(bodies + begin, bodies + end,
+      [axis](const Point& a, const Point& b) { return a[axis] < b[axis]; });
 
-static inline void buildBinaryTree(Cell* cells, double* bodies, long long nbodies, long long levels) {
-  cells[0].N[0] = 0;
-  cells[0].N[1] = nbodies;
-  auto get_bounds = [=](double* bodies, long long nbodies, double R[]) {
-    const std::array<double, 3>* bodies3 = (const std::array<double, 3>*)(&bodies[0]);
-    const std::array<double, 3>* bodies3_end = (const std::array<double, 3>*)(&bodies[nbodies * 3]);
-    double Xmin[3], Xmax[3];
-    for (int i = 0; i < 3; i++) {
-      auto minmax = std::minmax_element(bodies3, bodies3_end,
-        [=](const std::array<double, 3>& x, const std::array<double, 3>& y) { return x[i] < y[i]; });
-      Xmin[i] = (*minmax.first)[i]; Xmax[i] = (*minmax.second)[i];
-    }
-    std::transform(Xmin, &Xmin[3], Xmax, R, [](double min, double max) { return (min == max && min == 0.) ? 0. : ((max - min) * 0.5 + 1.e-8); });
-  };
-  get_bounds(bodies, nbodies, cells[0].R.data());
-
-  long long nleaf = 1ll << levels;
-  for (long long i = 0; i < nleaf - 1; i++) {
-    Cell& ci = cells[i];
-    long long sdim = std::distance(ci.R.begin(), std::max_element(ci.R.begin(), ci.R.end()));
-    long long i_begin = ci.N[0];
-    long long i_end = ci.N[1];
-
-    std::array<double, 3>* bodies3 = reinterpret_cast<std::array<double, 3>*>(&bodies[i_begin * 3]);
-    std::array<double, 3>* bodies3_end = reinterpret_cast<std::array<double, 3>*>(&bodies[i_end * 3]);
-    std::sort(bodies3, bodies3_end,
-      [=](std::array<double, 3>& i, std::array<double, 3>& j) { return i[sdim] < j[sdim]; });
-
-    long long len = (i << 1) + 1;
-    Cell& c0 = cells[len];
-    Cell& c1 = cells[len + 1];
-    long long loc = i_begin + (i_end - i_begin) / 2;
-    c0.N[0] = i_begin;
-    c0.N[1] = loc;
-    c1.N[0] = loc;
-    c1.N[1] = i_end;
-
-    get_bounds(bodies + i_begin * 3, loc - i_begin, c0.R.data());
-    get_bounds(bodies + loc * 3, i_end - loc, c1.R.data());
+    const long long mid = begin + (end - begin) / 2;
+    const long long left = 2 * i + 1;
+    cells[left].N = {begin, mid};
+    cells[left + 1].N = {mid, end};
+    cellBounds(bodies + begin, bodies + mid, cells[left].R);
+    cellBounds(bodies + mid, bodies + end, cells[left + 1].R);
   }
 }
 
@@ -641,9 +564,16 @@ struct BlrOptions {
   char data = 'Z';
 };
 
+static inline long long blrTreeLevels(long long order, long long leafSize) {
+  long long levels = 0;
+  for (long long count = order / leafSize; count > 1; count /= 2)
+    ++levels;
+  return levels;
+}
+
 static inline BlrOptions parseBlrArguments(int argc, char* argv[],
-                                          std::initializer_list<std::pair<std::string_view, int&>> extra = {}) {
-  BlrOptions options;
+                                          std::initializer_list<std::pair<std::string_view, int&>> extra = {},
+                                          BlrOptions options = {}) {
   const std::array<std::string_view, 3> keys{"N", "leaf_size", "eps"};
   std::size_t positional = 0;
   for (int i = 1; i < argc; ++i) {
@@ -686,9 +616,7 @@ static inline bool runBlrBenchmark(const BlrOptions& options, std::string_view b
     throw std::invalid_argument("SVD tolerance must be finite and nonnegative");
 
   leaf_size = Nbody < leaf_size ? Nbody : leaf_size;
-  long long levels = 0;
-  for (long long leafCount = Nbody / leaf_size; leafCount > 1; leafCount /= 2)
-    ++levels;
+  const long long levels = blrTreeLevels(Nbody, leaf_size);
   long long Nleaf = (long long)1 << levels;
   long long ncells = Nleaf + Nleaf - 1;
 
@@ -715,20 +643,15 @@ static inline bool runBlrBenchmark(const BlrOptions& options, std::string_view b
       solver(solverHandle, cusolverDnDestroy);
   checkSolver(cusolverDnSetStream(solver.get(), stream.get()), "cusolverDnSetStream");
 
-  //Laplace3D eval(1.);
-  //Yukawa3D eval(1, 1.);
-  //Gaussian eval(0.005);
   Helmholtz3D eval(4., 1.E0);
 
-  std::vector<double> body(Nbody * 3);
+  std::vector<Point> body(Nbody);
   std::vector<T> Xbody(Nbody);
   std::vector<Cell> cells(ncells);
 
-  mesh_sphere(&body[0], Nbody);
-  //uniform_unit_cube_rnd(&body[0], Nbody, 3, 999);
-  //uniform_unit_cube(&body[0], Nbody, 3);
+  mesh_sphere(body.data(), Nbody);
   buildBinaryTree(cells.data(), body.data(), Nbody, levels);
-  cells.erase(cells.begin(), cells.begin() + (Nleaf - 1));
+  const Cell* leaves = cells.data() + (Nleaf - 1);
 
   const long long cellsPerRank = Nleaf / mpi_size;
   const long long remainder = Nleaf % mpi_size;
@@ -739,13 +662,14 @@ static inline bool runBlrBenchmark(const BlrOptions& options, std::string_view b
   std::vector<long long> leafOffsets(Nleaf + 1);
   std::int32_t tileRows = 0, tileCols = 0;
   for (long long j = 0; j < Nleaf; ++j) {
-    leafOffsets[j] = cells[j].N[0];
-    const auto bodyCount = static_cast<std::int32_t>(cells[j].N[1] - cells[j].N[0]);
+    const auto [begin, end] = leaves[j].N;
+    leafOffsets[j] = begin;
+    const auto bodyCount = static_cast<std::int32_t>(end - begin);
     tileCols = std::max(tileCols, bodyCount);
     if (j >= localCellBegin && j < localCellEnd)
       tileRows = std::max(tileRows, bodyCount);
   }
-  leafOffsets.back() = cells.back().N[1];
+  leafOffsets.back() = Nbody;
   const long long localRowBegin = leafOffsets[localCellBegin];
   const long long localRowEnd = leafOffsets[localCellEnd];
   const long long localRowCount = localRowEnd - localRowBegin;
@@ -766,7 +690,7 @@ static inline bool runBlrBenchmark(const BlrOptions& options, std::string_view b
     const long long rows = leafOffsets[i + 1] - leafOffsets[i];
     for (long long j = 0; j < Nleaf; ++j, tile += blockedA.tileSize()) {
       const long long cols = leafOffsets[j + 1] - leafOffsets[j];
-      gen_matrix(eval, rows, cols, body.data() + 3 * leafOffsets[i], body.data() + 3 * leafOffsets[j],
+      gen_matrix(eval, rows, cols, body.data() + leafOffsets[i], body.data() + leafOffsets[j],
                  hostTile.data());
       copyRectangle(tile, blockedA.tile_rows, hostTile.data(), rows, rows, cols, cudaMemcpyHostToDevice, stream.get());
       checkCuda(cudaStreamSynchronize(stream.get()));

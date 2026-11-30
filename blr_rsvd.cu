@@ -89,7 +89,7 @@ public:
         else
           checkBlas(cublasDnrm2_64(this->blas, elements, input, 1, &norm));
         if (!std::isfinite(norm)) throw std::runtime_error("Nonfinite BLR tile norm");
-        if (norm == 0. || eps >= 1.) return 0;
+        if (norm == 0.) return 0;
         if (eps == 0.) return fullRank;
 
         const int storageRank = (elements - 1) / (static_cast<long long>(rows) + cols);
@@ -97,14 +97,7 @@ public:
         if (rank <= 0) return fullRank;
         factorize(rows, cols, rank, work);
 
-        long double captured = 0.;
-        for (double s : work.singularValues.host) {
-          if (!std::isfinite(s) || s < 0.) throw std::runtime_error("Invalid cuSOLVER GESVDR singular value");
-          const long double scaled = static_cast<long double>(s) / norm;
-          captured += scaled * scaled;
-        }
-        const long double relativeTail = std::sqrt(std::max(0.L, 1.L - captured));
-        return relativeTail <= eps ? rank : fullRank;
+        return rsvdMeetsTolerance(norm, work.singularValues.host.data(), rank, eps) ? rank : fullRank;
       },
       [&](int rows, int cols, int rank, const DeviceScalar*, DeviceScalar* left, DeviceScalar* right) {
         scaleSvdColumns(this->blas, rows, rank, deviceData(work.u), left, work.singularValues, this->stream);

@@ -202,6 +202,19 @@ and the dense storage break-even point. The benchmark estimates the relative
 Frobenius tail from the input norm and retained singular values. Tiles whose
 estimated tail exceeds `eps` stay dense. Accepted tiles store `U*Σ` and `V`.
 
+`blr_kblas.app` runs the KBLAS FP64 strided-batch RSVD. It defaults to
+`data=D` and `eps=1e-6`, and accepts the same `K` option as `blr_rsvd.app`. Each
+batch is the contiguous run of off-diagonal tiles between successive diagonal
+tiles in local tile-row storage, clipped at MPI rank boundaries. The solver
+works on a copy of the padded batch. The original tiles supply the dense
+fallback when the same Frobenius energy test rejects a tile. KBLAS returns
+`U` and `A^T*U`, so the factors are stored without another scaling pass.
+Both `leaf_size` and the actual tile dimensions must be at most 1024.
+
+For both RSVD backends, `eps=1` accepts the selected rank for every nonzero
+off-diagonal tile whose factors save storage and meet the backend's rank
+limits. Diagonal tiles stay dense.
+
 # HSS construction benchmark
 
 `hss_cusolver.app` constructs a real or complex FP64 HSS representation from a distributed
