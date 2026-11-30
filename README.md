@@ -244,11 +244,9 @@ For HSS, `Scalars stored` compares the total lengths of the `U`, `V`, `A`, and
 counts as one scalar of the selected real or complex type.
 Both HSS and BLR report the stored count as a percentage of dense storage.
 
-All benchmarks require MPI and a Hyacin installation built with NCCL. CMake
-always builds the dense and HSS targets and links MPI; no MPI/NCCL feature flags
-are needed. Both `bootstrap_posix_fork` and `bootstrap_mpi` are always available
-in `benchmark_common.hpp`. The distributed dense benchmarks currently call the POSIX
-bootstrap and use `CUDA_VISIBLE_DEVICES`; HSS always uses MPI.
+All benchmarks require MPI and a Hyacin installation built with NCCL. The
+distributed dense, BLR, and HSS benchmarks use MPI for process startup and
+NCCL for GPU communication.
 
 # Benchmark headers
 
@@ -262,37 +260,29 @@ shared header directly and provides the simpler real/complex FP64 vendor wrapper
 and reference checks. Each benchmark includes its backend header; HSS remains
 independent of all three headers.
 
-# Multiple ranks per GPU
+# Launching distributed dense benchmarks
 
-The distributed dense benchmarks (`xsvd_1drow_hyacin`, `xgevd_vendor`, and
-`bootstrap_check`) enable `NCCL_MULTI_RANK_GPU_ENABLE=1` before NCCL initialization.
-This requires NCCL 2.31 or newer. Use `ranks=3` or `ranks=4` to launch more POSIX
-ranks than visible GPUs. Omitting `ranks` launches one rank on one GPU;
-`ranks=0` explicitly selects one rank per visible GPU. Device assignment is `local_rank % device_count`, so all selected device
-indices remain valid when ranks outnumber GPUs.
-
-```
-CUDA_VISIBLE_DEVICES=0,1 ./build/bootstrap_check.app ranks=3
-CUDA_VISIBLE_DEVICES=0,1 ./build/xsvd_1drow_hyacin.app data=D ranks=4
-CUDA_VISIBLE_DEVICES=0,1 ./build/xgevd_vendor.app data=Z ranks=4
-```
-
-HSS does not call this environment helper and retains its existing launch behavior.
-
-# Profiling POSIX ranks with Nsight Systems
-
-For benchmarks using `bootstrap_posix_fork`, enable tracing of forked children
-before `exec`:
+Run an executable directly for one MPI rank. Use your MPI launcher to set the
+rank count for a distributed run.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1 nsys profile --trace-fork-before-exec=true ./build/bootstrap_check.app ranks=2
+CUDA_VISIBLE_DEVICES=0,1 mpiexec -n 3 ./build/bootstrap_check.app
+CUDA_VISIBLE_DEVICES=0,1 mpiexec -n 4 ./build/xsvd_1drow_hyacin.app data=D
+CUDA_VISIBLE_DEVICES=0,1 mpiexec -n 4 ./build/xgevd_vendor.app data=Z
 ```
 
-Without this option, a forked rank can abort under the profiler and leave the
-other ranks waiting inside NCCL initialization. This command was verified with
-Nsight Systems 2026.4.1. NVIDIA still documents limitations for
-[profiling fork without exec](https://docs.nvidia.com/nsight-systems/UserGuide/index.html);
-the MPI bootstrap is the more reliable profiling path.
+These three executables set `NCCL_MULTI_RANK_GPU_ENABLE=1` before initializing
+NCCL and assign each rank to `local_rank % device_count`. Running multiple ranks
+per GPU requires NCCL 2.31 or newer.
+
+# Hyacin tuning options
+
+The dense Hyacin benchmarks accept `algo=`, `batch=`, `u_corr=`, and
+`jacobi=` as overrides for the corresponding Hyacin environment variables.
+When you omit an option, Hyacin uses the inherited environment or its
+[library default](https://github.com/QxGbM/hyacinth/blob/main/README.md).
+The library defaults are `algo=A`, `batch=8192`, `u_corr=7`, and `jacobi=3`.
+The benchmarks enable `HYACIN_CREATE_TIMER=1` to report kernel timings.
 
 # Fixed-rank HSS with RSVD
 

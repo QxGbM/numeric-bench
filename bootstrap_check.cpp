@@ -2,18 +2,13 @@
 #include <benchmark_common.hpp>
 
 int32_t main(int32_t argc, char* argv[]) try {
-  int32_t ranks = 1;
-  for (int32_t i = 1; i < argc; ++i) {
-    if (std::strncmp(argv[i], "ranks=", 6) == 0) { std::sscanf(argv[i], "ranks=%d", &ranks); }
-    else { fprintf(stderr, "Ignored parameter: %s\n", argv[i]); }
-  }
+  MPI_Init(&argc, &argv);
+  if (argc != 1) throw std::invalid_argument("Usage: mpiexec -n <ranks> bootstrap_check.app");
   int32_t world_rank, world_size, local_rank; ncclUniqueId id;
-  enable_nccl_multi_rank_gpu();
-  bootstrap_posix_fork(world_rank, local_rank, world_size, id, ranks);
+  bootstrap_mpi(world_rank, local_rank, world_size, id);
 
   int32_t device_count = 0; LIBRARY_CHECK(cudaGetDeviceCount(&device_count));
-  int32_t device_picked = 1 < device_count ? local_rank % device_count : 0;
-  LIBRARY_CHECK(cudaSetDevice(device_picked));
+  int32_t device_picked = 0; LIBRARY_CHECK(cudaGetDevice(&device_picked));
   
   char pciBusId[20];
   LIBRARY_CHECK(cudaDeviceGetPCIBusId(pciBusId, 20, device_picked));
@@ -35,11 +30,14 @@ int32_t main(int32_t argc, char* argv[]) try {
   printf("All-reduce: %d, Expected: %d\n", one, world_size);
   
   LIBRARY_CHECK(cudaFree(dev));
+  LIBRARY_CHECK(cudaStreamDestroy(stream));
   LIBRARY_CHECK(ncclCommDestroy(comm));
-  return 0;
+  MPI_Finalize();
+  return one == world_size ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 catch (const std::exception& error) {
   fprintf(stderr, "%s\n", error.what());
+  MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
   return EXIT_FAILURE;
 }

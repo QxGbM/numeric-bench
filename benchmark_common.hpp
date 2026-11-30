@@ -7,7 +7,6 @@
 #include <cusolverDn.h>
 #include <nccl.h>
 #include <mpi.h>
-#include <unistd.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -194,33 +193,21 @@ inline void enable_nccl_multi_rank_gpu() {
     throw std::runtime_error("Could not enable NCCL multi-rank GPU support");
 }
 
-inline void bootstrap_posix_fork(int32_t& world_rank, int32_t& local_rank, int32_t& world_size, ncclUniqueId& id, int32_t requested_ranks = 1) {
-  const char* devices = std::getenv("CUDA_VISIBLE_DEVICES");
-  if (devices == nullptr) { throw std::runtime_error("CUDA_VISIBLE_DEVICES is unset"); }
-  if (devices[0] == '\0') { throw std::runtime_error("No CUDA device visible"); }
-
-  if (requested_ranks < 0) throw std::invalid_argument("ranks must be nonnegative (zero selects one rank per visible GPU)");
-  std::string dev_str(devices);
-  world_size = requested_ranks > 0 ? requested_ranks : 1 + std::count(dev_str.begin(), dev_str.end(), ',');
-  int32_t rank = 0;
-  LIBRARY_CHECK(ncclGetUniqueId(&id));
-  for (int32_t i = 1; i < world_size; ++i) if (rank == 0) {
-    int32_t pid = ::fork();
-    if (pid == -1) { throw std::runtime_error("POSIX Fork Failure"); }
-    rank = pid ? 0 : i;
-  }
-  world_rank = local_rank = rank;
-}
-
+// The caller keeps MPI initialized until CUDA and NCCL work has finished.
 inline void bootstrap_mpi(int32_t& world_rank, int32_t& local_rank, int32_t& world_size, ncclUniqueId& id) {
-  MPI_Init(nullptr, nullptr);
-  MPI_Comm shmcomm; MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &shmcomm);
+  MPI_Comm local;
+  MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &local);
   MPI_Comm_rank(MPI_COMM_WORLD, &world_rank);
-  MPI_Comm_rank(shmcomm, &local_rank);
+  MPI_Comm_rank(local, &local_rank);
   MPI_Comm_size(MPI_COMM_WORLD, &world_size);
-  MPI_Comm_free(&shmcomm);
+  MPI_Comm_free(&local);
+
+  enable_nccl_multi_rank_gpu();
+  int device_count = 0;
+  LIBRARY_CHECK(cudaGetDeviceCount(&device_count));
+  if (device_count == 0) throw std::runtime_error("No CUDA device visible");
+  LIBRARY_CHECK(cudaSetDevice(local_rank % device_count));
 
   if (world_rank == 0) LIBRARY_CHECK(ncclGetUniqueId(&id));
   MPI_Bcast(&id, sizeof(ncclUniqueId), MPI_BYTE, 0, MPI_COMM_WORLD);
-  MPI_Finalize();
 }

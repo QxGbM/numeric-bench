@@ -3,15 +3,14 @@
 #include <iostream>
 
 template <class T>
-int32_t run(int32_t argc, char* argv[]) {
+void run(int32_t argc, char* argv[]) {
   int64_t gM = 2048, N = 2048, K = 1500, mb = 512;
-  int32_t ranks = 1;
 
   for (int32_t i = 1; i < argc; ++i) {
     if (std::strncmp(argv[i], "M=", 2) == 0) { std::sscanf(argv[i], "M=%ld", &gM); }
     else if (std::strncmp(argv[i], "N=", 2) == 0) { std::sscanf(argv[i], "N=%ld", &N); }
     else if (std::strncmp(argv[i], "K=", 2) == 0) { std::sscanf(argv[i], "K=%ld", &K); }
-    else if (std::strncmp(argv[i], "ranks=", 6) == 0) { std::sscanf(argv[i], "ranks=%d", &ranks); }
+    else if (std::strncmp(argv[i], "ranks=", 6) == 0) { throw std::invalid_argument("Set the rank count with your MPI launcher, for example mpiexec -n 2"); }
     else if (std::strncmp(argv[i], "mb=", 3) == 0) { std::sscanf(argv[i], "mb=%ld", &mb); }
     else if (std::strncmp(argv[i], "data=", 5) == 0) {}
     else { std::cerr << "Ignored parameter: " << argv[i] << std::endl; }
@@ -20,12 +19,7 @@ int32_t run(int32_t argc, char* argv[]) {
   N = std::min(gM, N); K = std::min(N, K);
 
   int32_t world_rank, world_size, local_rank; ncclUniqueId id;
-  enable_nccl_multi_rank_gpu();
-  bootstrap_posix_fork(world_rank, local_rank, world_size, id, ranks);
-
-  int32_t device_count = 0; LIBRARY_CHECK(cudaGetDeviceCount(&device_count));
-  LIBRARY_CHECK(cudaSetDevice(1 < device_count ? local_rank % device_count : 0));
-  LIBRARY_CHECK(cudaDeviceReset());
+  bootstrap_mpi(world_rank, local_rank, world_size, id);
 
   int32_t grid_row = world_rank, tile_m = world_size;
   int64_t lM = mb * (gM / (mb * tile_m));
@@ -147,19 +141,22 @@ int32_t run(int32_t argc, char* argv[]) {
     vendor_precision<T>, grid_row, gM, N, K, err, duration, kernel_time / double(tile_m), comm_time / double(tile_m));
 
   LIBRARY_CHECK(cudaGetLastError());
-  return 0;
 }
 
 int32_t main(int32_t argc, char* argv[]) try {
+  MPI_Init(&argc, &argv);
   char precision = 'D';
   for (int32_t i = 1; i < argc; ++i)
     if (std::strncmp(argv[i], "data=", 5) == 0) precision = argv[i][5];
   switch (precision) {
-    case 'D': return run<double>(argc, argv);
-    case 'Z': return run<std::complex<double>>(argc, argv);
+    case 'D': run<double>(argc, argv); break;
+    case 'Z': run<std::complex<double>>(argc, argv); break;
     default: throw std::invalid_argument("Supported precisions: data=D or data=Z");
   }
+  MPI_Finalize();
+  return 0;
 } catch (const std::exception& error) {
   std::cerr << error.what() << std::endl;
+  MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
   return EXIT_FAILURE;
 }

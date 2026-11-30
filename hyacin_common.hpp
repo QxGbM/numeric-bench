@@ -2,6 +2,8 @@
 #include <benchmark_common.hpp>
 #include <hyacin.h>
 #include <cuda_fp16.h>
+#include <string_view>
+#include <utility>
 
 template <> constexpr bool benchmark_is_complex<__half2> = true;
 
@@ -45,10 +47,25 @@ inline double hyacin_check_norm_fp64(const hyacinHandle_t* handle, char opA, int
   return hyacinCheckNorm(handle, opA, M, N, A, lda, rank, V, ldv, hyacin_prec<T>());
 }
 
-inline void handle_param_environments(char algo, int32_t batch, int32_t u_corr, int32_t jacobi_sweeps) {
-  setenv("HYACIN_GRAM_ALGORITHM", std::string(1, algo).c_str(), 1);
-  setenv("HYACIN_GRAM_SEGMENT_K", std::to_string(batch).c_str(), 1);
-  setenv("HYACIN_QUANTIZE_BITS_CORR", std::to_string(u_corr).c_str(), 1);
-  setenv("HYACIN_JACOBI_SVD_SWEEPS", std::to_string(jacobi_sweeps).c_str(), 1);
-  setenv("HYACIN_CREATE_TIMER", "1", 1);
+inline void set_hyacin_environment(const char* name, const char* value) {
+  if (setenv(name, value, 1) != 0)
+    throw std::runtime_error(std::string("Could not set ") + name);
+}
+
+inline bool parse_hyacin_environment_argument(const char* argument) {
+  constexpr std::pair<std::string_view, const char*> options[] = {
+    {"algo=", "HYACIN_GRAM_ALGORITHM"},
+    {"batch=", "HYACIN_GRAM_SEGMENT_K"},
+    {"u_corr=", "HYACIN_QUANTIZE_BITS_CORR"},
+    {"jacobi=", "HYACIN_JACOBI_SVD_SWEEPS"},
+  };
+  const std::string_view arg(argument);
+  for (const auto& [prefix, name] : options) {
+    if (arg.substr(0, prefix.size()) != prefix) continue;
+    const char* value = argument + prefix.size();
+    if (*value == '\0') throw std::invalid_argument(std::string("Missing value for ") + argument);
+    set_hyacin_environment(name, value);
+    return true;
+  }
+  return false;
 }

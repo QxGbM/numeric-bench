@@ -62,10 +62,10 @@ template <class T, class R> inline void run(char prec, double eps, int64_t gM, i
 }
 
 int32_t main(int32_t argc, char* argv[]) try {
-  char prec = 'D', algo = 'A';
-  int64_t gM = 2048, N = 2048, K = 2048, mb = 512; int32_t jacobi_sweeps = 5, u_corr = 7, batch = 8192;
+  MPI_Init(&argc, &argv);
+  char prec = 'D';
+  int64_t gM = 2048, N = 2048, K = 2048, mb = 512;
   double eps = 1.e-12;
-  int32_t ranks = 1;
 
   for (int32_t i = 1; i < argc; ++i) {
     if (std::strncmp(argv[i], "M=", 2) == 0) { std::sscanf(argv[i], "M=%ld", &gM); }
@@ -73,23 +73,14 @@ int32_t main(int32_t argc, char* argv[]) try {
     else if (std::strncmp(argv[i], "K=", 2) == 0) { std::sscanf(argv[i], "K=%ld", &K); }
     else if (std::strncmp(argv[i], "data=", 5) == 0) { std::sscanf(argv[i], "data=%c", &prec); }
     else if (std::strncmp(argv[i], "eps=", 4) == 0) { std::sscanf(argv[i], "eps=%lf", &eps); }
-    else if (std::strncmp(argv[i], "ranks=", 6) == 0) { std::sscanf(argv[i], "ranks=%d", &ranks); }
+    else if (std::strncmp(argv[i], "ranks=", 6) == 0) { throw std::invalid_argument("Set the rank count with your MPI launcher, for example mpiexec -n 2"); }
     else if (std::strncmp(argv[i], "mb=", 3) == 0) { std::sscanf(argv[i], "mb=%ld", &mb); }
-    else if (std::strncmp(argv[i], "algo=", 5) == 0) { std::sscanf(argv[i], "algo=%c", &algo); }
-    else if (std::strncmp(argv[i], "jacobi=", 7) == 0) { std::sscanf(argv[i], "jacobi=%d", &jacobi_sweeps); }
-    else if (std::strncmp(argv[i], "u_corr=", 7) == 0) { std::sscanf(argv[i], "u_corr=%d", &u_corr); }
-    else if (std::strncmp(argv[i], "batch=", 6) == 0) { std::sscanf(argv[i], "batch=%d", &batch); }
-    else { std::cerr << "Ignored parameter: " << argv[i] << std::endl; }
+    else if (!parse_hyacin_environment_argument(argv[i])) { std::cerr << "Ignored parameter: " << argv[i] << std::endl; }
   }
-  handle_param_environments(algo, batch, u_corr, jacobi_sweeps);
+  set_hyacin_environment("HYACIN_CREATE_TIMER", "1");
 
   int32_t world_rank, world_size, local_rank; ncclUniqueId id;
-  enable_nccl_multi_rank_gpu();
-  bootstrap_posix_fork(world_rank, local_rank, world_size, id, ranks);
-
-  int32_t device_count = 0; LIBRARY_CHECK(cudaGetDeviceCount(&device_count));
-  LIBRARY_CHECK(cudaSetDevice(1 < device_count ? local_rank % device_count : 0));
-  LIBRARY_CHECK(cudaDeviceReset());
+  bootstrap_mpi(world_rank, local_rank, world_size, id);
 
   switch(prec) {
     case 'D': run<double, double>(prec, eps, gM, N, K, mb, world_rank, world_size, id); break;
@@ -98,14 +89,16 @@ int32_t main(int32_t argc, char* argv[]) try {
     case 'Z': run<cuDoubleComplex, double>(prec, eps, gM, N, K, mb, world_rank, world_size, id); break;
     case 'C': run<cuComplex, float>(prec, eps, gM, N, K, mb, world_rank, world_size, id); break;
     case 'J': run<__half2, __half>(prec, eps, gM, N, K, mb, world_rank, world_size, id); break;
-    default: break;
+    default: throw std::invalid_argument("Supported precisions: data=D, S, H, Z, C or J");
   }
 
   LIBRARY_CHECK(cudaGetLastError());
+  MPI_Finalize();
   return 0;
 }
 
 catch (const std::exception& error) {
   fprintf(stderr, "%s\n", error.what());
+  MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
   return EXIT_FAILURE;
 }

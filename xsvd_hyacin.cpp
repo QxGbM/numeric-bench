@@ -45,8 +45,8 @@ template <class T, class R> inline void run(char prec, double eps, int64_t M, in
 }
 
 int32_t main(int32_t argc, char* argv[]) try {
-  char prec = 'D', algo = 'A';
-  int64_t M = 2048, N = 2048, K = 2048; int32_t jacobi_sweeps = 5, u_corr = 7, batch = 8192;
+  char prec = 'D';
+  int64_t M = 2048, N = 2048, K = 2048;
   double eps = 1.e-12;
 
   for (int32_t i = 1; i < argc; ++i) {
@@ -55,13 +55,9 @@ int32_t main(int32_t argc, char* argv[]) try {
     else if (std::strncmp(argv[i], "K=", 2) == 0) { std::sscanf(argv[i], "K=%ld", &K); }
     else if (std::strncmp(argv[i], "data=", 5) == 0) { std::sscanf(argv[i], "data=%c", &prec); }
     else if (std::strncmp(argv[i], "eps=", 4) == 0) { std::sscanf(argv[i], "eps=%lf", &eps); }
-    else if (std::strncmp(argv[i], "algo=", 5) == 0) { std::sscanf(argv[i], "algo=%c", &algo); }
-    else if (std::strncmp(argv[i], "jacobi=", 7) == 0) { std::sscanf(argv[i], "jacobi=%d", &jacobi_sweeps); }
-    else if (std::strncmp(argv[i], "u_corr=", 7) == 0) { std::sscanf(argv[i], "u_corr=%d", &u_corr); }
-    else if (std::strncmp(argv[i], "batch=", 6) == 0) { std::sscanf(argv[i], "batch=%d", &batch); }
-    else { std::cerr << "Ignored parameter: " << argv[i] << std::endl; }
+    else if (!parse_hyacin_environment_argument(argv[i])) { std::cerr << "Ignored parameter: " << argv[i] << std::endl; }
   }
-  handle_param_environments(algo, batch, u_corr, jacobi_sweeps);
+  set_hyacin_environment("HYACIN_CREATE_TIMER", "1");
 
   LIBRARY_CHECK(cudaSetDevice(0));
   LIBRARY_CHECK(cudaDeviceReset());
