@@ -25,6 +25,12 @@ class BlockedDenseCustom : public BlockedDense<T> {
   const RsvdOptions options;
   cusolverDnParams_t params = nullptr;
 
+  int fitRank(int rows, int cols) const {
+    const long long elements = static_cast<long long>(rows) * cols;
+    const int storageRank = (elements - 1) / (static_cast<long long>(rows) + cols);
+    return std::min({options.rank, storageRank, std::min(rows, cols) - options.oversampling - 1});
+  }
+
   void factorize(int rows, int cols, int rank, Workspace& work) const {
     work.u.resize(static_cast<std::size_t>(rows) * rank);
     work.v.resize(static_cast<std::size_t>(cols) * rank);
@@ -73,6 +79,12 @@ public:
     blr_report::field("Power iterations", options.powerIterations);
   }
 
+  double svdFlops(int rows, int cols, int storedRank, double tolerance) const {
+    // A zero stored rank comes from a zero-norm tile, which bypasses GESVDR.
+    if (storedRank == 0 || tolerance == 0. || fitRank(rows, cols) <= 0) return 0.;
+    return blrGesvdFlops<T>(rows, cols);
+  }
+
   BLR<T> toBLR(const std::vector<long long>& leafOffsets, long long firstCell, double tolerance) override {
     Workspace work;
     return this->toBLRWith(leafOffsets, firstCell, tolerance,
@@ -92,8 +104,7 @@ public:
         if (norm == 0.) return 0;
         if (eps == 0.) return fullRank;
 
-        const int storageRank = (elements - 1) / (static_cast<long long>(rows) + cols);
-        const int rank = std::min({options.rank, storageRank, fullRank - options.oversampling - 1});
+        const int rank = fitRank(rows, cols);
         if (rank <= 0) return fullRank;
         factorize(rows, cols, rank, work);
 

@@ -19,6 +19,11 @@ class BlockedDenseCustom : public BlockedDense<double> {
   kblasHandle_t handle = nullptr;
   kblasRandState_t state = nullptr;
 
+  int batchRank(double eps) const {
+    const int storageRank = (checkedInt(tileSize()) - 1) / (tile_rows + tile_cols);
+    return eps > 0. ? std::min(rankCap, storageRank) : 0;
+  }
+
   void storeDense(BLR<double>& result, std::size_t index, int rows, int cols, const double* tile) const {
     result.dims[index] = {rows, cols, std::min(rows, cols)};
     auto& dense = result.U[index];
@@ -115,6 +120,10 @@ public:
 
   void reportOptions() const { blr_report::field("Rank cap", rankCap); }
 
+  double svdFlops(int, int, int, double tolerance) const {
+    return batchRank(tolerance) > 0 ? blrGesvdFlops<double>(tile_rows, tile_cols) : 0.;
+  }
+
   BLR<double> toBLR(const std::vector<long long>& offsets, long long firstCell, double eps) override {
     if (gridM > 0 && A.empty())
       throw std::logic_error("BlockedDense tile storage has already been consumed");
@@ -126,8 +135,7 @@ public:
 
     // Rank must save storage on the padded shape. Check actual dimensions before storing factors.
     const int strideA = checkedInt(tileSize());
-    const int storageRank = (strideA - 1) / (tile_rows + tile_cols);
-    const int rank = eps > 0. ? std::min(rankCap, storageRank) : 0;
+    const int rank = batchRank(eps);
     const int maxBatch = gridM > 1 ? gridN : std::max(firstCell, gridN - 1 - firstCell);
     Workspace work;
     work.deviceNorms.resize(maxBatch);

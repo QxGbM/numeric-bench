@@ -56,7 +56,8 @@ static inline void problem(std::string_view benchmark, int ranks, long long orde
 }
 
 static inline void results(unsigned long long stored, unsigned long long dense, double error,
-                    double constructionTime, double compressedMatvecTime, double denseMatvecTime) {
+                           double constructionTime, double compressedMatvecTime, double denseMatvecTime,
+                           double totalSvdFlops, double maxRankSvdFlops) {
   std::ostringstream storagePercent;
   storagePercent << std::fixed << std::setprecision(2) << 100. * stored / dense;
   field("Scalars stored", stored, " / ", dense, " (", storagePercent.str(), "%)");
@@ -64,6 +65,8 @@ static inline void results(unsigned long long stored, unsigned long long dense, 
   field("Construction time (s)", constructionTime);
   field("Compressed matvec (s)", compressedMatvecTime);
   field("Dense matvec (s)", denseMatvecTime);
+  field("GESVD-equiv FLOPs sum", totalSvdFlops);
+  field("GESVD-equiv FLOPs max", maxRankSvdFlops);
 }
 
 }  // namespace hss_report
@@ -90,6 +93,14 @@ constexpr cudaDataType hssCudaType = hssComplex<T> ? CUDA_C_64F : CUDA_R_64F;
 
 template <class T>
 constexpr size_t hssDoublesPerScalar = sizeof(T) / sizeof(double);
+
+// Same GESVD work estimate used by the vendor benchmark, in real FLOPs.
+template <class T>
+static inline double hssGesvdFlops(long long rows, long long cols) {
+  const double m = std::max(rows, cols), n = std::min(rows, cols);
+  const double scalarFactor = hssComplex<T> ? 4. : 1.;
+  return scalarFactor * (4. * m * n * n + 8. * n * n * n + 9. * n * n);
+}
 
 template <class T>
 class DenseMatrix {
@@ -119,6 +130,7 @@ public:
   void adjointA(long long localN, ncclComm_t ncclPrime, ncclComm_t ncclSub);
   virtual void compress(std::vector<long long>& recipe, std::vector<T>& basis,
                 ncclComm_t ncclPrime, ncclComm_t ncclSub);
+  virtual double svdFlops(long long rows, long long cols) const { return hssGesvdFlops<T>(rows, cols); }
   // Each new replica group contains complete old groups, including their representatives.
   void redistribute(long long localM, ncclComm_t ncclPrimeOld, ncclComm_t ncclPrimeNew, ncclComm_t ncclSubNew);
 
@@ -1022,6 +1034,36 @@ inline void HSS<T>::evalMatVecA(DenseMatrix<T>& matA, const Cell cells[]) {
 }
 
 template <class T>
+static inline double countLocalHssSvdFlops(const HSS<T>& hss, const DenseMatrix<T>& backend) {
+  double localFlops = 0.;
+  // The root has no off-diagonal blocks and never invokes compression.
+  for (long long level = hss.levels; level > 0; --level) {
+    const MPI_Comm representatives = hss.prime(level);
+    if (representatives == MPI_COMM_NULL) continue;
+
+    const auto& layout = hss.comm[level];
+    const auto& factors = hss.A[level];
+    const long long begin = layout.oLocal(), end = begin + layout.lenLocal();
+    const long long localDenseCols = factors.VRowPrefixes[end] - factors.VRowPrefixes[begin];
+    const long long localTruncatedRows = factors.UColPrefixes[end] - factors.UColPrefixes[begin];
+    long long dimensions[2]{};
+    MPI_Reduce(&localDenseCols, &dimensions[0], 1, MPI_LONG_LONG, MPI_SUM, 0, representatives);
+    MPI_Reduce(&localTruncatedRows, &dimensions[1], 1, MPI_LONG_LONG, MPI_SUM, 0, representatives);
+    MPI_Bcast(dimensions, 2, MPI_LONG_LONG, 0, representatives);
+
+    if (hss.Far_local[level].RowIndex[layout.lenLocal()] == 0) continue;
+    const auto [denseCols, truncatedRows] = dimensions;
+    for (long long cell = begin; cell < end; ++cell) {
+      const long long uRows = factors.URowPrefixes[cell + 1] - factors.URowPrefixes[cell];
+      const long long vRows = factors.VRowPrefixes[cell + 1] - factors.VRowPrefixes[cell];
+      localFlops += backend.svdFlops(denseCols, uRows);
+      localFlops += backend.svdFlops(truncatedRows, vRows);
+    }
+  }
+  return localFlops;
+}
+
+template <class T>
 inline void HSS<T>::writeRanksCsv(const std::string& path, int worldRank) const {
   if ((1LL << levels) > std::numeric_limits<int>::max() / 2)
     throw std::overflow_error("HSS rank CSV exceeds the MPI gather count limit");
@@ -1432,13 +1474,19 @@ static inline void runHssBenchmark(std::string_view benchmark, long long Nbody, 
     localScalars += level.U.size() + level.V.size() + level.A.size() + level.C.size();
   MPI_Reduce(&localScalars, &storedScalars, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, world);
 
+  const double localSvdFlops = countLocalHssSvdFlops(matA, denseA);
+  double totalSvdFlops = 0., maxRankSvdFlops = 0.;
+  MPI_Reduce(&localSvdFlops, &totalSvdFlops, 1, MPI_DOUBLE, MPI_SUM, 0, world);
+  MPI_Reduce(&localSvdFlops, &maxRankSvdFlops, 1, MPI_DOUBLE, MPI_MAX, 0, world);
+
   if (mpi_rank == 0) {
     int mpi_size = 1;
     MPI_Comm_size(world, &mpi_size);
     const auto denseScalars = static_cast<unsigned long long>(Nbody) * Nbody;
     hss_report::problem(benchmark, mpi_size, Nbody, leaf_size, hssComplex<T> ? 'Z' : 'D');
     report(denseA);
-    hss_report::results(storedScalars, denseScalars, matvecError, constructionTime, compressedMatvecTime, denseMatvecTime);
+    hss_report::results(storedScalars, denseScalars, matvecError, constructionTime,
+                        compressedMatvecTime, denseMatvecTime, totalSvdFlops, maxRankSvdFlops);
   }
 
   if (!csvPath.empty()) matA.writeRanksCsv(csvPath, mpi_rank);

@@ -40,6 +40,10 @@ public:
   DenseMatrixCustom(const DenseMatrixCustom&) = delete;
   DenseMatrixCustom& operator=(const DenseMatrixCustom&) = delete;
 
+  double svdFlops(long long rows, long long cols) const override {
+    return hssGesvdFlops<T>(rows, cols);
+  }
+
   void compress(std::vector<long long>& recipe, std::vector<T>& basis,
                 ncclComm_t ncclPrime, ncclComm_t ncclSub) override {
     if (!std::isfinite(this->eps) || this->eps < 0.)

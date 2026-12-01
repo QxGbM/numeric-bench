@@ -215,6 +215,11 @@ For both RSVD backends, `eps=1` accepts the selected rank for every nonzero
 off-diagonal tile whose factors save storage and meet the backend's rank
 limits. Diagonal tiles stay dense.
 
+BLR reports total and maximum per-rank GESVD-equivalent FLOPs outside the
+timers. The estimate counts each off-diagonal factorization, including tiles
+that fall back to dense storage afterward. KBLAS uses the padded dimensions
+passed to its batched solver. Tiles that bypass factorization contribute zero.
+
 # HSS construction benchmark
 
 `hss_cusolver.app` constructs a real or complex FP64 HSS representation from a distributed
@@ -256,6 +261,15 @@ For HSS, `Scalars stored` compares the total lengths of the `U`, `V`, `A`, and
 `N*N` entries. Replicas count once per rank that stores them. Each entry
 counts as one scalar of the selected real or complex type.
 Both HSS and BLR report the stored count as a percentage of dense storage.
+
+HSS reports estimated GESVD-equivalent FLOPs for the U and V compression
+passes. `GESVD-equiv FLOPs sum` adds the work across MPI ranks, and
+`GESVD-equiv FLOPs max` is the largest total assigned to any one rank.
+The estimate uses each backend's constructed block dimensions and the same
+GESVD work model for all three. At each level, the U pass counts a
+`sum(Vrow)`-by-`Urow` SVD per cell, and the V pass counts a
+`sum(Ucol)`-by-`Vrow` SVD per cell after U truncation. Only representative
+ranks contribute SVD work. The counters run outside the timers.
 
 All benchmarks require MPI and a Hyacin installation built with NCCL. The
 distributed dense, BLR, and HSS benchmarks use MPI for process startup and

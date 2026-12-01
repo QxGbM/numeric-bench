@@ -46,15 +46,26 @@ static inline void problem(std::string_view benchmark, int ranks, long long orde
   field("Data", data);
 }
 
-static inline void results(unsigned long long stored, unsigned long long dense, double error,
-                    double constructionTime, double compressedMatvecTime, double denseMatvecTime) {
+template <class ReportOptions>
+static inline void results(double tolerance, ReportOptions reportOptions, long long leafCells,
+                           long long minCellsPerRank, long long maxCellsPerRank, long long compressedTiles,
+                           unsigned long long stored, unsigned long long dense, double error,
+                           double constructionTime, double compressedMatvecTime, double denseMatvecTime,
+                           double totalSvdFlops, double maxRankSvdFlops) {
   std::ostringstream storagePercent;
   storagePercent << std::fixed << std::setprecision(2) << 100. * stored / dense;
+  field("SVD tolerance", tolerance);
+  reportOptions();
+  field("Leaf cells", leafCells);
+  field("Leaf cells per rank", minCellsPerRank, '-', maxCellsPerRank);
+  field("Compressed tiles", compressedTiles, " / ", leafCells * leafCells);
   field("Scalars stored", stored, " / ", dense, " (", storagePercent.str(), "%)");
   field("Matvec relative err", error);
   field("Construction time (s)", constructionTime);
   field("Compressed matvec (s)", compressedMatvecTime);
   field("Dense matvec (s)", denseMatvecTime);
+  field("GESVD-equiv FLOPs sum", totalSvdFlops);
+  field("GESVD-equiv FLOPs max", maxRankSvdFlops);
 }
 
 }  // namespace blr_report
@@ -67,6 +78,14 @@ static_assert(sizeof(cuDoubleComplex) == 2 * sizeof(double));
 
 template <class T>
 constexpr bool blrComplex = std::is_same_v<T, std::complex<double>>;
+
+// Same GESVD work estimate used by the vendor benchmark, in real FLOPs.
+template <class T>
+static inline double blrGesvdFlops(int rows, int cols) {
+  const double m = std::max(rows, cols), n = std::min(rows, cols);
+  const double scalarFactor = blrComplex<T> ? 4. : 1.;
+  return scalarFactor * (4. * m * n * n + 8. * n * n * n + 9. * n * n);
+}
 
 template <class T>
 using BlrDeviceScalar = std::conditional_t<blrComplex<T>, cuDoubleComplex, double>;
@@ -270,6 +289,7 @@ public:
               const T* x, T* localY) const;
   // Consumes the dense tile storage after building the BLR matrix.
   virtual BLR<T> toBLR(const std::vector<long long>& leafOffsets, long long firstCell, double tolerance);
+  double svdFlops(int rows, int cols, int, double) const { return blrGesvdFlops<T>(rows, cols); }
   virtual ~BlockedDense() = default;
   void reportOptions() const {}
 
@@ -720,27 +740,29 @@ static inline bool runBlrBenchmark(const BlrOptions& options, std::string_view b
   const double error = norms[1] == 0. ? std::sqrt(norms[0]) : std::sqrt(norms[0] / norms[1]);
 
   long long localStats[2] = {};
+  double localSvdFlops = 0.;
   for (std::size_t index = 0; index < blr.dims.size(); ++index) {
     const auto [rows, cols, rank] = blr.dims[index];
     localStats[0] += rank < std::min(rows, cols);
     localStats[1] += blr.U[index].size() + blr.V[index].size();
+    if (localCellBegin + static_cast<long long>(index / blr.gridN) != static_cast<long long>(index % blr.gridN))
+      localSvdFlops += blockedA.svdFlops(rows, cols, rank, tolerance);
   }
   long long stats[2];
   MPI_Reduce(localStats, stats, 2, MPI_LONG_LONG, MPI_SUM, 0, world);
 
-  const double localTimes[] = {blockedTime, compressionTime, blrTime};
-  double maxTimes[3];
-  MPI_Reduce(localTimes, maxTimes, 3, MPI_DOUBLE, MPI_MAX, 0, world);
+  double totalSvdFlops = 0.;
+  MPI_Reduce(&localSvdFlops, &totalSvdFlops, 1, MPI_DOUBLE, MPI_SUM, 0, world);
+  const double localMaxima[] = {blockedTime, compressionTime, blrTime, localSvdFlops};
+  double maxima[4];
+  MPI_Reduce(localMaxima, maxima, 4, MPI_DOUBLE, MPI_MAX, 0, world);
 
   if (mpi_rank == 0) {
     const long long denseScalars = Nbody * Nbody;
     blr_report::problem(benchmark, mpi_size, Nbody, leaf_size, options.data);
-    blr_report::field("SVD tolerance", tolerance);
-    blockedA.reportOptions();
-    blr_report::field("Leaf cells", Nleaf);
-    blr_report::field("Leaf cells per rank", cellsPerRank, '-', cellsPerRank + (remainder != 0));
-    blr_report::field("Compressed tiles", stats[0], " / ", Nleaf * Nleaf);
-    blr_report::results(stats[1], denseScalars, error, maxTimes[1], maxTimes[2], maxTimes[0]);
+    blr_report::results(tolerance, [&] { blockedA.reportOptions(); }, Nleaf,
+                        cellsPerRank, cellsPerRank + (remainder != 0), stats[0], stats[1], denseScalars,
+                        error, maxima[1], maxima[2], maxima[0], totalSvdFlops, maxima[3]);
   }
 
   return std::isfinite(error);

@@ -61,6 +61,10 @@ public:
     K = static_cast<int>(next);
   }
 
+  double svdFlops(long long rows, long long cols) const override {
+    return hssGesvdFlops<T>(rows, cols);
+  }
+
   void compress(std::vector<long long>& recipe, std::vector<T>& basis,
                 ncclComm_t ncclPrime, ncclComm_t ncclSub) override {
     if (K <= 0 || oversampling < 0 || power_iters < 0)
