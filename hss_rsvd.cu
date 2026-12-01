@@ -35,13 +35,13 @@ public:
   DenseMatrixCustom(long long localM, long long N, ncclComm_t ncclPrime, ncclComm_t ncclSub,
                     cublasHandle_t blas, cusolverDnHandle_t solver, cudaStream_t stream,
                     int rank_leaves = 200, int oversampling = 0, int power_iters = 0,
-                    double alpha = 1.15, std::optional<double> beta = std::nullopt)
+                    std::optional<double> beta = std::nullopt, double gamma = 0.)
     : Base(localM, N, ncclPrime, ncclSub, blas, solver, stream),
       leafRank(rank_leaves), K(rank_leaves),
-      oversampling(oversampling), power_iters(power_iters), alpha(alpha),
-      beta(beta.value_or(double(rank_leaves))), gamma(double(rank_leaves) - this->beta) {
-    if (!std::isfinite(alpha) || alpha <= 0. || !std::isfinite(this->beta))
-      throw std::invalid_argument("RSVD requires finite beta and finite positive alpha");
+      oversampling(oversampling), power_iters(power_iters), alpha(double(rank_leaves) - gamma),
+      beta(beta.value_or(0.15 * rank_leaves)), gamma(gamma) {
+    if (!std::isfinite(this->beta) || !std::isfinite(gamma))
+      throw std::invalid_argument("RSVD requires finite beta and gamma");
     CUSOLVER_CHECK(cusolverDnCreateParams(&params));
   }
 
@@ -51,9 +51,8 @@ public:
 
   void iterateTolerance() override {
     ++levelFromLeaves;
-    // Evaluate gamma + beta * alpha^level from the leaf rank to avoid cancellation.
-    const double rank = beta == 0. ? double(leafRank)
-      : leafRank + beta * std::expm1(levelFromLeaves * std::log(alpha));
+    // Use alpha + gamma = leafRank to evaluate the model from the leaf rank.
+    const double rank = leafRank + beta * levelFromLeaves + gamma * (std::ldexp(1., levelFromLeaves) - 1.);
     // Treat values within floating-point roundoff of an integer as that integer.
     const double roundoff = 8. * std::numeric_limits<double>::epsilon() * std::max(1., std::abs(rank));
     const double next = std::ceil(rank - roundoff);
@@ -108,7 +107,7 @@ public:
 
 template <class T>
 static void runBenchmark(long long Nbody, long long leaf_size, int rank_leaves, int oversampling,
-                         int power_iters, double alpha, std::optional<double> beta, const std::string& csvPath) {
+                         int power_iters, std::optional<double> beta, double gamma, const std::string& csvPath) {
   runHssBenchmark<DenseMatrixCustom<T>>("HSS cuSOLVER RSVD", Nbody, leaf_size, csvPath,
     [](DenseMatrixCustom<T>&) {},
     [rank_leaves](const DenseMatrixCustom<T>& matrix) {
@@ -119,23 +118,24 @@ static void runBenchmark(long long Nbody, long long leaf_size, int rank_leaves, 
       hss_report::field("Alpha", matrix.alpha);
       hss_report::field("Beta", matrix.beta);
       hss_report::field("Gamma", matrix.gamma);
-    }, rank_leaves, oversampling, power_iters, alpha, beta);
+    }, rank_leaves, oversampling, power_iters, beta, gamma);
 }
 
 static void runBenchmark(int argc, char* argv[]) {
   long long Nbody = 2048, leaf_size = 512;
   int rank_leaves = 200, oversampling = 0, power_iters = 0;
-  double alpha = 1.15;
   std::optional<double> beta;
+  double gamma = 0.;
   std::string csvPath;
   const char precision = parseHssArguments(argc, argv, csvPath,
     hssOption("N", Nbody), hssOption("leaf_size", leaf_size), hssOption("K", rank_leaves), hssOption("oversampling", oversampling),
-    hssOption("piters", power_iters), hssOption("alpha", alpha), hssOption("beta", beta));
-  if (rank_leaves <= 0 || oversampling < 0 || power_iters < 0 || !std::isfinite(alpha) || alpha <= 0.)
-    throw std::invalid_argument("Require positive rank_leaves/alpha and nonnegative oversampling/power_iters");
-  if (beta && !std::isfinite(*beta)) throw std::invalid_argument("Require finite beta");
-  if (precision == 'D') runBenchmark<double>(Nbody, leaf_size, rank_leaves, oversampling, power_iters, alpha, beta, csvPath);
-  else runBenchmark<std::complex<double>>(Nbody, leaf_size, rank_leaves, oversampling, power_iters, alpha, beta, csvPath);
+    hssOption("piters", power_iters), hssOption("beta", beta), hssOption("gamma", gamma));
+  if (rank_leaves <= 0 || oversampling < 0 || power_iters < 0)
+    throw std::invalid_argument("Require positive K and nonnegative oversampling and piters");
+  if ((beta && !std::isfinite(*beta)) || !std::isfinite(gamma))
+    throw std::invalid_argument("Require finite beta and gamma");
+  if (precision == 'D') runBenchmark<double>(Nbody, leaf_size, rank_leaves, oversampling, power_iters, beta, gamma, csvPath);
+  else runBenchmark<std::complex<double>>(Nbody, leaf_size, rank_leaves, oversampling, power_iters, beta, gamma, csvPath);
 }
 
 } // namespace

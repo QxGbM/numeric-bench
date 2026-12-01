@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+from itertools import combinations
 import math
 from pathlib import Path
 import statistics
@@ -30,79 +31,72 @@ def rank_rmse(targets, schedule):
     return math.sqrt(statistics.mean((rank - target) ** 2 for rank, target in zip(schedule, targets)))
 
 
-def fit_maximum(targets):
-    """Fit gamma + beta * alpha**level above every measured level maximum."""
-    if len(targets) < 3 or min(targets) == max(targets):
-        return max(1, max(targets)), 0.0, 1.0
-
-    def fit_at_growth(log_alpha):
-        # This basis has x[0] = 0 and x[1] = 1, even when alpha is close to 1.
-        delta = math.expm1(log_alpha)
-        x = [math.expm1(level * log_alpha) / delta for level in range(len(targets))]
-        root_x = math.expm1(len(targets) * log_alpha) / delta
-        constraints = [(xi, max(1, rank)) for xi, rank in zip(x, targets)] + [(root_x, 1)]
-
-        # The minimum intercept for a slope is max(y - slope*x) over the constraints.
-        # This gives a piecewise quadratic error in slope. Check each stationary
-        # slope and each point where the active constraint can change.
-        slopes = [
-            sum((xi - xj) * (yi - yj) for xi, yi in zip(x, targets))
-            / sum((xi - xj) ** 2 for xi in x)
-            for xj, yj in constraints
-        ]
-        slopes.extend((yj - yi) / (xj - xi)
-                      for j, (xj, yj) in enumerate(constraints)
-                      for xi, yi in constraints[:j] if xj != xi)
-
-        candidates = []
-        for slope in slopes:
-            leaf = max(yj - slope * xj for xj, yj in constraints)
-            predictions = [leaf + slope * xi for xi in x]
-            candidates.append((rank_rmse(targets, predictions), leaf, slope / delta))
-        return min(candidates)
-
-    # Search both growing and saturating curves, then refine around the best growth.
-    # A small gap at alpha=1 avoids the unidentifiable constant parameterization.
-    bound = min(4.0, 32.0 / (len(targets) - 1))
-    step = bound / 64
-
-    def score(log_alpha):
-        return fit_at_growth(log_alpha), log_alpha
-
-    best = min(score(i * step) for i in range(-64, 65) if i)
-    best = min(best, score(-1e-4), score(1e-4))
-    for _ in range(5):
-        center = best[1]
-        step /= 8
-        best = min(best, *(score(center + i * step) for i in range(-8, 9)
-                           if 1e-4 <= abs(center + i * step) <= bound))
-
-    (_, leaf, beta), log_alpha = best
-    return max(1, math.ceil(leaf)), beta, math.exp(log_alpha)
+def round_rank_up(rank):
+    # Match the benchmark's treatment of roundoff at integer boundaries.
+    return math.ceil(rank - 8 * math.ulp(1.0) * max(1.0, abs(rank)))
 
 
-def rank_schedule(leaf_rank, beta, alpha, level_count):
-    schedule = [leaf_rank]
-    for level in range(1, level_count):
-        rank = leaf_rank + beta * math.expm1(level * math.log(alpha))
-        # Match the benchmark's treatment of roundoff at integer boundaries.
-        schedule.append(math.ceil(rank - 8 * math.ulp(1.0) * max(1.0, abs(rank))))
-    return schedule
+def fit_linear_dyadic(targets):
+    """Fit alpha + beta*level + gamma*2**level above all level maxima."""
+    import numpy as np
+
+    depth = len(targets)
+    constant = max(1, max(targets))
+    if depth < 3 or min(targets) == max(targets):
+        return constant, 0.0, 0.0
+
+    # Use the leaf rank as the intercept and scale both other columns.
+    # Include the root in the constraints to keep its rank parameter positive.
+    levels = np.arange(depth + 1, dtype=float)
+    dyadic = np.exp2(levels) - 1
+    design = np.column_stack((np.ones_like(levels), levels / depth, dyadic / dyadic[-1]))
+    observed = design[:-1]
+    lower = np.array([max(1, rank) for rank in targets] + [1])
+    best = np.array([constant, 0.0, 0.0])
+    best_error = rank_rmse(targets, observed @ best)
+
+    # A constrained least-squares optimum has at most three independent
+    # active bounds. Solve the equality-constrained fit for each such subset.
+    for count in range(4):
+        for indices in combinations(range(depth + 1), count):
+            active = design[list(indices)]
+            # QR separates the directions fixed by the equalities from the free
+            # directions, where the usual least-squares fit applies.
+            q, r = np.linalg.qr(active.T, mode="complete")
+            coeff = q[:, :count] @ np.linalg.solve(r[:count].T, lower[list(indices)])
+            free = q[:, count:]
+            coeff += free @ np.linalg.lstsq(observed @ free, targets - observed @ coeff, rcond=None)[0]
+            if np.any(design @ coeff < lower - 1e-8):
+                continue
+            error = rank_rmse(targets, observed @ coeff)
+            if error < best_error:
+                best, best_error = coeff, error
+
+    return max(1, round_rank_up(best[0])), float(best[1] / depth), float(best[2] / dyadic[-1])
 
 
-def print_maximum_fit(targets):
-    leaf_rank, beta, alpha = fit_maximum(targets)
-    schedule = rank_schedule(leaf_rank, beta, alpha, len(targets))
-    print("Maximum fit (shifted exponential)")
-    print(f"  RSVD arguments:   K={leaf_rank} alpha={alpha!r} beta={beta!r}")
-    print(f"  Gamma:            {leaf_rank - beta!r}")
-    print("  targets by level:", ", ".join(map(str, targets)))
-    print("  RSVD ranks:      ", ", ".join(map(str, schedule)))
+def linear_dyadic_schedule(leaf_rank, beta, gamma, level_count):
+    return [round_rank_up(leaf_rank + beta * level + gamma * (2**level - 1))
+            for level in range(level_count)]
+
+
+def print_rank_fit(targets, schedule):
+    print("  ranks by level:  ", ", ".join(map(str, schedule)))
     print(f"  rank RMSE:        {rank_rmse(targets, schedule):.2f}")
+    print(f"  sum excess ranks: {sum(rank - target for rank, target in zip(schedule, targets))}")
+
+
+def print_linear_dyadic_fit(targets):
+    leaf_rank, beta, gamma = fit_linear_dyadic(targets)
+    schedule = linear_dyadic_schedule(leaf_rank, beta, gamma, len(targets))
+    print("Maximum fit (linear plus dyadic)")
+    print(f"  RSVD arguments:   K={leaf_rank} beta={beta!r} gamma={gamma!r}")
+    print(f"  Alpha:            {leaf_rank - gamma!r}")
+    print_rank_fit(targets, schedule)
     return schedule
 
 
-def plot_ranks(ranks, maximum_schedule, output):
+def plot_ranks(ranks, schedule, output):
     from matplotlib.figure import Figure
 
     # Spread cells within each series so tied ranks and overlapping U/V pairs stay visible.
@@ -120,7 +114,7 @@ def plot_ranks(ranks, maximum_schedule, output):
     ax.grid(color="#e2e8f0")
     ax.scatter([x - 0.20 for x in positions], rank_u, s=22, color="#16589e", label="U rank")
     ax.scatter([x + 0.20 for x in positions], rank_v, s=22, marker="s", color="#ca5627", label="V rank")
-    ax.scatter(levels, maximum_schedule, s=65, marker="^", color="#13704a", label="Maximum fit")
+    ax.scatter(levels, schedule, s=65, marker="^", color="#13704a", label="Maximum fit")
     ax.set(title="HSS basis ranks by level", xlabel="Level from leaves (leaf = 0)", ylabel="Basis rank")
     ax.set_xticks(levels)
     ax.set_xlim(-0.5, len(ranks) - 0.5)
@@ -141,8 +135,9 @@ def main():
     try:
         ranks = read_ranks(args.csv)
         maxima = [max(rank for pair in pairs for rank in pair) for pairs in ranks]
-        maximum_schedule = print_maximum_fit(maxima)
-        plot_ranks(ranks, maximum_schedule, output)
+        print("Measured maxima:   ", ", ".join(map(str, maxima)))
+        schedule = print_linear_dyadic_fit(maxima)
+        plot_ranks(ranks, schedule, output)
     except ImportError as error:
         parser.exit(1, f"Matplotlib is required to save the plot ({error})\n")
     except (ValueError, KeyError, OSError, csv.Error) as error:

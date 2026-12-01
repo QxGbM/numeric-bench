@@ -107,28 +107,28 @@ int main(int argc, char* argv[]) try {
   {
     DenseMatrixCustom<double> defaults(6, 10, comm, nullptr, blas, solver, stream);
     require(defaults.eps == 0. && defaults.K == 200 && defaults.oversampling == 0 &&
-            defaults.power_iters == 0 && defaults.alpha == 1.15 &&
-            defaults.beta == 200. && defaults.gamma == 0., "RSVD defaults must match the benchmark");
+            defaults.power_iters == 0 && defaults.alpha == 200. &&
+            defaults.beta == 30. && defaults.gamma == 0., "RSVD defaults must match the benchmark");
     defaults.iterateTolerance();
     require(defaults.K == 230, "The default beta must be used in the rank schedule");
-    DenseMatrixCustom<double> customLeafRank(6, 10, comm, nullptr, blas, solver, stream, 8, 0, 0, 1.25);
-    require(customLeafRank.beta == 8. && customLeafRank.gamma == 0., "The default beta must follow a custom leaf rank");
-    for (int rank : {10, 13, 16}) {
+    DenseMatrixCustom<double> customLeafRank(6, 10, comm, nullptr, blas, solver, stream, 8);
+    require(customLeafRank.beta == 1.2 && customLeafRank.alpha == 8., "The default model must follow a custom leaf rank");
+    for (int rank : {10, 11, 12}) {
       customLeafRank.iterateTolerance();
       require(customLeafRank.K == rank, "The default schedule must round up K at each level");
     }
-    DenseMatrixCustom<double> shifted(6, 10, comm, nullptr, blas, solver, stream, 8, 0, 0, 1.25, 16.);
-    require(shifted.K == 8 && shifted.gamma == -8., "The shifted model must allow negative gamma");
-    DenseMatrix<double>& shiftedHook = shifted;
-    for (int rank : {12, 17, 24, 32}) {
-      shiftedHook.iterateTolerance();
-      require(shifted.K == rank, "Shifted ranks must be computed from the leaf level and rounded up");
+    DenseMatrixCustom<double> dyadic(6, 10, comm, nullptr, blas, solver, stream, 8, 0, 0, 2., 1.);
+    require(dyadic.K == 8 && dyadic.alpha == 7., "Alpha and gamma must sum to the leaf rank");
+    DenseMatrix<double>& dyadicHook = dyadic;
+    for (int rank : {11, 15, 21, 31}) {
+      dyadicHook.iterateTolerance();
+      require(dyadic.K == rank, "The level hook must evaluate the linear and dyadic terms");
     }
     DenseMatrixCustom<double> fitted(6, 10, comm, nullptr, blas, solver, stream,
-                                    350, 0, 0, 0.9484112416962123, -5237.556071552833);
-    for (int rank : {621, 877, 1120, 1350, 1569}) {
+                                    77, 0, 0, 27.430622009569387, -1.7148325358851688);
+    for (int rank : {103, 127, 148, 161, 161, 134}) {
       fitted.iterateTolerance();
-      require(fitted.K == rank, "Negative beta and shifted integer boundaries must agree with the Python fit");
+      require(fitted.K == rank, "Negative gamma and integer boundaries must agree with the Python fit");
     }
   }
   checkCompression<double>(10, 6, 1, 3, comm, blas, solver, stream);

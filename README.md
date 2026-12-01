@@ -242,10 +242,10 @@ export runs outside the construction and matvec timers.
 
 To plot the U and V ranks and estimate fixed-rank RSVD parameters, run
 `python3 plot_hss_ranks.py ranks.csv -o ranks.png` with Matplotlib installed.
-The script fits an upper envelope of the form `gamma + beta * alpha**level`
-to the maximum U or V rank at each level, excluding the root. It plots the
-measured ranks and the fitted RSVD schedule, and prints the RSVD arguments,
-integer ranks, and rank RMSE against the level maxima.
+The script fits `alpha + beta * level + gamma * 2**level` as an upper
+envelope of the maximum U or V rank at each non-root level. It plots the
+measured ranks and fitted integer schedule, and prints the RSVD arguments
+`K=`, `beta=`, and `gamma=` along with rank RMSE and total excess rank.
 
 `DenseMatrix<T>::eps` is public and initialized to `0.`. The benchmark sets it
 before HSS construction. The reported error compares the HSS and dense
@@ -306,16 +306,15 @@ independent of the dense benchmark headers. `DenseMatrixCustom`, defined in
 its RSVD behavior when HSS holds a `DenseMatrix<T>&`.
 
 ```
-CUDA_VISIBLE_DEVICES=0,1 mpiexec -n 2 ./build/hss_rsvd.app N=2048 leaf_size=512 K=200 oversampling=0 piters=0 alpha=1.15 data=D
+CUDA_VISIBLE_DEVICES=0,1 mpiexec -n 2 ./build/hss_rsvd.app N=2048 leaf_size=512 K=200 beta=30 gamma=0 data=D
 ```
 
-`K` sets the leaf rank (default 200). `oversampling` and `piters` default to 0,
-and `alpha` defaults to 1.15 and must be finite and positive. The rank
-schedule is `ceil(gamma + beta * alpha**level)`, where `gamma = leaf_rank - beta`
-and the leaves are at level 0. `beta` defaults to the requested leaf rank `K`,
-which gives `gamma = 0`. An explicit `beta` may have either sign as long as
-each computed rank is a positive integer.
-RSVD reports both `beta` and `gamma` and keeps the base class's `eps` field unused.
+`K` sets the leaf rank (default 200). `oversampling` and `piters` default to 0.
+The rank at level `L` is `ceil(alpha + beta * L + gamma * 2**L)`, with
+`alpha = K - gamma` so the schedule starts at `K` at the leaves.
+`beta` defaults to `0.15 * K` and `gamma` to 0. Both can have either sign
+as long as every computed rank is positive. RSVD reports the three model
+coefficients and keeps the base class's `eps` field unused.
 
 RSVD calls `cusolverDnXgesvdr` with `jobu=N`, `jobvt=S` on the original block
 shape, including wide blocks. It preserves the input and computes the compact
@@ -324,7 +323,7 @@ scale the compact factor nor read for tail truncation; every compressed block
 writes exactly `K` into its recipe. Invalid rank/oversampling combinations are
 rejected rather than silently reducing `K`: cuSOLVER requires
 [`K + oversampling < min(block rows, block cols)`](https://docs.nvidia.com/cuda/archive/13.3.1/cusolver/).
-The same constraint must hold as ranks grow across levels.
+The same constraint must hold at every level.
 
 GPU regression tests for tall/wide blocks, fixed rank on rank-deficient inputs,
 `A*V`, overlapping compaction, ignored `eps`, and virtual rank iteration can be
