@@ -24,14 +24,7 @@ class BlockedDenseCustom : public BlockedDense<double> {
     return eps > 0. ? std::min(rankCap, storageRank) : 0;
   }
 
-  void storeDense(BLR<double>& result, std::size_t index, int rows, int cols, const double* tile) const {
-    result.dims[index] = {rows, cols, std::min(rows, cols)};
-    auto& dense = result.U[index];
-    dense.resize(static_cast<std::size_t>(rows) * cols);
-    copyRectangle(deviceData(dense), rows, tile, tile_rows, rows, cols, cudaMemcpyDeviceToDevice, stream);
-  }
-
-  void compressBatch(BLR<double>& result, const std::vector<long long>& offsets, long long firstCell,
+  void compressBatch(BlrFactorBatch<double>& batch, const std::vector<long long>& offsets, long long firstCell,
                      std::size_t begin, int count, int rank, double eps, Workspace& work) const {
     const int strideA = checkedInt(tileSize());
     const int strideU = tile_rows * rank, strideV = tile_cols * rank;
@@ -71,27 +64,24 @@ class BlockedDenseCustom : public BlockedDense<double> {
       const double norm = work.norms[b];
       if (!std::isfinite(norm)) throw std::runtime_error("Nonfinite BLR tile norm");
       if (norm == 0.) {
-        result.dims[index] = {rows, cols, 0};
+        batch.append(index, rows, cols, 0);
         continue;
       }
       if (rank == 0 || (static_cast<long long>(rows) + cols) * rank >= static_cast<long long>(rows) * cols ||
           !rsvdMeetsTolerance(norm, work.singularValues.data() + static_cast<std::size_t>(b) * strideS, rank, eps)) {
-        storeDense(result, index, rows, cols, tiles + static_cast<std::size_t>(b) * strideA);
+        auto* dense = batch.append(index, rows, cols, std::min(rows, cols)).first;
+        copyRectangle(dense, rows, tiles + static_cast<std::size_t>(b) * strideA, tile_rows,
+                      rows, cols, cudaMemcpyDeviceToDevice, stream);
         continue;
       }
 
       // KBLAS returns U and A^T*U, with the singular values already absorbed in the right factor.
-      result.dims[index] = {rows, cols, rank};
-      auto& u = result.U[index];
-      auto& v = result.V[index];
-      u.resize(static_cast<std::size_t>(rows) * rank);
-      v.resize(static_cast<std::size_t>(cols) * rank);
-      copyRectangle(deviceData(u), rows, deviceData(work.u) + static_cast<std::size_t>(b) * strideU,
-                    tile_rows, rows, rank, cudaMemcpyDeviceToDevice, stream);
-      copyRectangle(deviceData(v), cols, deviceData(work.v) + static_cast<std::size_t>(b) * strideV,
-                    tile_cols, cols, rank, cudaMemcpyDeviceToDevice, stream);
+      const auto [left, right] = batch.append(index, rows, cols, rank);
+      copyRectangle(left, rows, deviceData(work.u) + static_cast<std::size_t>(b) * strideU, tile_rows,
+                    rows, rank, cudaMemcpyDeviceToDevice, stream);
+      copyRectangle(right, cols, deviceData(work.v) + static_cast<std::size_t>(b) * strideV, tile_cols,
+                    cols, rank, cudaMemcpyDeviceToDevice, stream);
     }
-    checkCuda(cudaStreamSynchronize(stream));
   }
 
 public:
@@ -130,8 +120,7 @@ public:
     if (!std::isfinite(eps) || eps < 0.)
       throw std::invalid_argument("SVD tolerance must be finite and nonnegative");
 
-    BLR<double> result(gridM, gridN, blas, stream);
-    if (gridM == 0) return result;
+    if (gridM == 0) return BLR<double>(gridM, gridN);
 
     // Rank must save storage on the padded shape. Check actual dimensions before storing factors.
     const int strideA = checkedInt(tileSize());
@@ -156,23 +145,11 @@ public:
       work.singularValues.resize(singularCount);
     }
 
-    std::size_t diagonal = firstCell;
-    const std::size_t diagonalStride = static_cast<std::size_t>(gridN) + 1;
-    for (std::size_t begin = 0; begin < result.dims.size();) {
-      if (begin == diagonal) {
-        const int rows = checkedInt(offsets[firstCell + begin / gridN + 1] - offsets[firstCell + begin / gridN]);
-        storeDense(result, begin, rows, rows, deviceData(A) + begin * strideA);
-        ++begin;
-        diagonal += diagonalStride;
-      } else {
-        const std::size_t end = std::min(diagonal, result.dims.size());
-        compressBatch(result, offsets, firstCell, begin, checkedInt(end - begin), rank, eps, work);
-        begin = end;
-      }
-    }
-    checkCuda(cudaStreamSynchronize(stream));
+    auto result = toBLRByBatch(offsets, firstCell, eps,
+      [&](BlrFactorBatch<double>& batch, std::size_t begin, std::size_t end) {
+        compressBatch(batch, offsets, firstCell, begin, checkedInt(end - begin), rank, eps, work);
+      });
     if (usesRsvd) checkKblas(kblasFreeWorkspace(handle), "kblasFreeWorkspace");
-    thrust::device_vector<double>{}.swap(A);
     return result;
   }
 };

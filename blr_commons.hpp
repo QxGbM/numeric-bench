@@ -153,6 +153,12 @@ static inline void copyRectangle(Dst* dst, long long dstStride, const Src* src, 
                              rows * sizeof(Dst), cols, kind, stream));
 }
 
+template <class T>
+static inline void copyTileToHost(T* dst, const BlrDeviceScalar<T>* src, int rows, int cols,
+                                 int srcStride, cudaStream_t stream) {
+  copyRectangle(dst, rows, src, srcStride, rows, cols, cudaMemcpyDeviceToHost, stream);
+}
+
 template <class DeviceScalar>
 static inline void adjointBlock(cublasHandle_t blas, const DeviceScalar* src,
                                 long long rows, long long cols, long long srcStride,
@@ -181,6 +187,23 @@ static inline void tileGemv(cublasHandle_t blas, bool adjoint, int rows, int col
     checkBlas(cublasZgemv(blas, adjoint ? CUBLAS_OP_C : CUBLAS_OP_N, rows, cols,
                           &one, tile, lda, x, 1, &beta, y, 1));
   }
+}
+
+extern "C" void dgemv_(const char*, const int*, const int*, const double*, const double*,
+                        const int*, const double*, const int*, const double*, double*, const int*) noexcept;
+extern "C" void zgemv_(const char*, const int*, const int*, const std::complex<double>*, const std::complex<double>*,
+                        const int*, const std::complex<double>*, const int*, const std::complex<double>*,
+                        std::complex<double>*, const int*) noexcept;
+
+template <class T>
+static inline void hostTileGemv(bool adjoint, int rows, int cols, const T* tile, const T* x, T* y, bool add) {
+  const char op = adjoint ? (blrComplex<T> ? 'C' : 'T') : 'N';
+  const int inc = 1;
+  const T one(1.), beta(add ? 1. : 0.);
+  if constexpr (blrComplex<T>)
+    zgemv_(&op, &rows, &cols, &one, tile, &rows, x, &inc, &beta, y, &inc);
+  else
+    dgemv_(&op, &rows, &cols, &one, tile, &rows, x, &inc, &beta, y, &inc);
 }
 
 template <class T>
@@ -252,22 +275,60 @@ static inline void scaleSvdColumns(cublasHandle_t blas, int rows, int rank, cons
 
 template <class T>
 class BLR {
-  using DeviceScalar = BlrDeviceScalar<T>;
-
 public:
   const std::int32_t gridM, gridN;
   std::vector<std::array<std::int32_t, 3>> dims;
-  // Tiles are U * V^H. At full rank U holds the dense tile and V is empty.
-  std::vector<thrust::device_vector<DeviceScalar>> U, V;
+  // Tiles are U * V^H. Dense tiles occupy only the U buffer.
+  std::vector<std::size_t> UPrefixes, VPrefixes;
+  std::vector<T> U, V;
 
-  // The caller owns both handles and keeps cuBLAS bound to the stream.
-  BLR(std::int32_t localCells, std::int32_t leafCells, cublasHandle_t blas, cudaStream_t stream);
+  BLR(std::int32_t localCells, std::int32_t leafCells);
+  void recordTile(std::size_t index, int rows, int cols, int rank);
   void matVec(const std::vector<long long>& leafOffsets, long long firstCell,
               const T* x, T* localY) const;
+};
 
-private:
-  const cublasHandle_t blas;
-  const cudaStream_t stream;
+// Reuse packed device storage for consecutive off-diagonal tiles.
+template <class T>
+class BlrFactorBatch {
+  using DeviceScalar = BlrDeviceScalar<T>;
+  BLR<T>& result;
+  cudaStream_t stream;
+  thrust::device_vector<DeviceScalar> u, v;
+
+  DeviceScalar* append(thrust::device_vector<DeviceScalar>& buffer, std::size_t offset, std::size_t end) {
+    if (offset == end) return nullptr;
+    if (end > buffer.size()) {
+      // Finish queued writes before Thrust can move the packed data.
+      checkCuda(cudaStreamSynchronize(stream));
+      buffer.resize(std::max(end, buffer.size() + buffer.size() / 2), thrust::no_init);
+    }
+    return deviceData(buffer) + offset;
+  }
+
+  void download(std::vector<T>& host, const thrust::device_vector<DeviceScalar>& packed, std::size_t end) const {
+    const std::size_t begin = host.size();
+    if (begin == end) return;
+    host.resize(end);
+    checkCuda(cudaMemcpyAsync(host.data() + begin, deviceData(packed), (end - begin) * sizeof(T),
+                              cudaMemcpyDeviceToHost, stream));
+  }
+
+public:
+  BlrFactorBatch(BLR<T>& result, cudaStream_t stream) : result(result), stream(stream) {}
+
+  std::pair<DeviceScalar*, DeviceScalar*> append(std::size_t index, int rows, int cols, int rank) {
+    result.recordTile(index, rows, cols, rank);
+    const auto uBegin = result.U.size(), vBegin = result.V.size();
+    return {append(u, result.UPrefixes[index] - uBegin, result.UPrefixes[index + 1] - uBegin),
+            append(v, result.VPrefixes[index] - vBegin, result.VPrefixes[index + 1] - vBegin)};
+  }
+
+  void download(std::size_t end) const {
+    download(result.U, u, result.UPrefixes[end]);
+    download(result.V, v, result.VPrefixes[end]);
+    checkCuda(cudaStreamSynchronize(stream));
+  }
 };
 
 template <class T>
@@ -298,15 +359,26 @@ protected:
   template <class FitTile, class StoreFactors>
   BLR<T> toBLRWith(const std::vector<long long>& leafOffsets, long long firstCell, double tolerance,
                 FitTile fitTile, StoreFactors storeFactors);
+  template <class PackBatch>
+  BLR<T> toBLRByBatch(const std::vector<long long>& leafOffsets, long long firstCell, double tolerance,
+                      PackBatch packBatch);
   const cublasHandle_t blas;
   const cusolverDnHandle_t solver;
   const cudaStream_t stream;
 };
 
 template <class T>
-BLR<T>::BLR(std::int32_t localCells, std::int32_t leafCells, cublasHandle_t blas, cudaStream_t stream)
+BLR<T>::BLR(std::int32_t localCells, std::int32_t leafCells)
   : gridM(localCells), gridN(leafCells), dims(static_cast<std::size_t>(gridM) * gridN),
-    U(dims.size()), V(dims.size()), blas(blas), stream(stream) {}
+    UPrefixes(dims.size() + 1), VPrefixes(dims.size() + 1) {}
+
+template <class T>
+void BLR<T>::recordTile(std::size_t index, int rows, int cols, int rank) {
+  dims[index] = {rows, cols, rank};
+  const bool dense = rank == std::min(rows, cols);
+  UPrefixes[index + 1] = UPrefixes[index] + static_cast<std::size_t>(rows) * (dense ? cols : rank);
+  VPrefixes[index + 1] = VPrefixes[index] + (dense ? 0 : static_cast<std::size_t>(cols) * rank);
+}
 
 template <class T>
 void BLR<T>::matVec(const std::vector<long long>& leafOffsets, long long firstCell,
@@ -319,30 +391,27 @@ void BLR<T>::matVec(const std::vector<long long>& leafOffsets, long long firstCe
       maxRank = std::max(maxRank, rank);
 
   const long long firstRow = leafOffsets[firstCell];
-  thrust::device_vector<DeviceScalar> deviceX(leafOffsets.back()), intermediate(maxRank);
-  thrust::device_vector<DeviceScalar> deviceY(leafOffsets[firstCell + gridM] - firstRow, DeviceScalar{});
-  checkCuda(cudaMemcpyAsync(deviceData(deviceX), x, deviceX.size() * sizeof(DeviceScalar),
-                            cudaMemcpyHostToDevice, stream));
+  std::vector<T> intermediate(maxRank);
+  std::fill_n(localY, leafOffsets[firstCell + gridM] - firstRow, T{});
 
   std::size_t index = 0;
   for (int i = 0; i < gridM; ++i) {
-    auto* y = deviceData(deviceY) + (leafOffsets[firstCell + i] - firstRow);
+    auto* y = localY + (leafOffsets[firstCell + i] - firstRow);
     for (int j = 0; j < gridN; ++j, ++index) {
       const auto [rows, cols, rank] = dims[index];
       if (rank == 0) continue;
 
-      const auto* blockX = deviceData(deviceX) + leafOffsets[j];
-      const auto* left = deviceData(U[index]);
+      const auto* blockX = x + leafOffsets[j];
+      const auto* left = U.data() + UPrefixes[index];
       if (rank == std::min(rows, cols)) {
-        tileGemv(blas, false, rows, cols, rows, left, blockX, y, true);
+        hostTileGemv(false, rows, cols, left, blockX, y, true);
       } else {
-        auto* tmp = deviceData(intermediate);
-        tileGemv(blas, true, cols, rank, cols, deviceData(V[index]), blockX, tmp, false);
-        tileGemv(blas, false, rows, rank, rows, left, tmp, y, true);
+        auto* tmp = intermediate.data();
+        hostTileGemv(true, cols, rank, V.data() + VPrefixes[index], blockX, tmp, false);
+        hostTileGemv(false, rows, rank, left, tmp, y, true);
       }
     }
   }
-  copyToHost(localY, deviceData(deviceY), deviceY.size() * sizeof(DeviceScalar), stream);
 }
 
 template <class T>
@@ -383,51 +452,72 @@ void BlockedDense<T>::matVec(const std::vector<long long>& leafOffsets, long lon
 }
 
 template <class T>
-template <class FitTile, class StoreFactors>
-BLR<T> BlockedDense<T>::toBLRWith(const std::vector<long long>& leafOffsets, long long firstCell, double tolerance,
-                           FitTile fitTile, StoreFactors storeFactors) {
+template <class PackBatch>
+BLR<T> BlockedDense<T>::toBLRByBatch(const std::vector<long long>& leafOffsets, long long firstCell, double tolerance,
+                                    PackBatch packBatch) {
   if (gridM > 0 && A.empty())
     throw std::logic_error("BlockedDense tile storage has already been consumed");
   if (!std::isfinite(tolerance) || tolerance < 0.)
     throw std::invalid_argument("SVD tolerance must be finite and nonnegative");
 
-  BLR<T> result(gridM, gridN, blas, stream);
+  BLR<T> result(gridM, gridN);
   if (gridM == 0) return result;
 
-  const auto* tile = deviceData(A);
-  std::size_t index = 0;
-  for (int i = 0; i < gridM; ++i) {
-    const long long globalRow = firstCell + i;
-    const int rows = checkedInt(leafOffsets[globalRow + 1] - leafOffsets[globalRow]);
-    for (int j = 0; j < gridN; ++j, ++index, tile += tileSize()) {
-      const int cols = checkedInt(leafOffsets[j + 1] - leafOffsets[j]);
-      const int fullRank = std::min(rows, cols);
-      const std::size_t denseSize = static_cast<std::size_t>(rows) * cols;
-      auto& left = result.U[index];
-      auto& right = result.V[index];
-      int rank = fullRank;
-      if (globalRow != j) {
-        rank = fitTile(rows, cols, tile, tolerance);
-        if (rank < 0 || rank > fullRank)
-          throw std::runtime_error("BLR backend returned a rank outside [0, min(M,N)]");
-        if ((static_cast<std::size_t>(rows) + cols) * rank >= denseSize)
-          rank = fullRank;
-      }
-
-      result.dims[index] = {rows, cols, rank};
-      if (rank == fullRank) {
-        left.resize(denseSize);
-        copyRectangle(deviceData(left), rows, tile, tile_rows, rows, cols, cudaMemcpyDeviceToDevice, stream);
-      } else if (rank > 0) {
-        left.resize(static_cast<std::size_t>(rows) * rank);
-        right.resize(static_cast<std::size_t>(cols) * rank);
-        storeFactors(rows, cols, rank, tile, deviceData(left), deviceData(right));
-      }
+  BlrFactorBatch<T> batch(result, stream);
+  std::size_t diagonal = firstCell;
+  const std::size_t diagonalStride = static_cast<std::size_t>(gridN) + 1;
+  for (std::size_t begin = 0; begin < result.dims.size();) {
+    if (begin == diagonal) {
+      const long long row = firstCell + begin / gridN;
+      const int rows = checkedInt(leafOffsets[row + 1] - leafOffsets[row]);
+      result.recordTile(begin, rows, rows, rows);
+      result.U.resize(result.UPrefixes[begin + 1]);
+      copyTileToHost(result.U.data() + result.UPrefixes[begin],
+                     deviceData(A) + begin * tileSize(), rows, rows, tile_rows, stream);
       checkCuda(cudaStreamSynchronize(stream));
+      ++begin;
+      diagonal += diagonalStride;
+    } else {
+      const std::size_t end = std::min(diagonal, result.dims.size());
+      packBatch(batch, begin, end);
+      batch.download(end);
+      begin = end;
     }
   }
   thrust::device_vector<DeviceScalar>{}.swap(A);
   return result;
+}
+
+template <class T>
+template <class FitTile, class StoreFactors>
+BLR<T> BlockedDense<T>::toBLRWith(const std::vector<long long>& leafOffsets, long long firstCell, double tolerance,
+                                 FitTile fitTile, StoreFactors storeFactors) {
+  return toBLRByBatch(leafOffsets, firstCell, tolerance,
+    [&](BlrFactorBatch<T>& batch, std::size_t begin, std::size_t end) {
+      const auto* tile = deviceData(A) + begin * tileSize();
+      for (std::size_t index = begin; index < end; ++index, tile += tileSize()) {
+        const long long globalRow = firstCell + index / gridN;
+        const int j = index % gridN;
+        const int rows = checkedInt(leafOffsets[globalRow + 1] - leafOffsets[globalRow]);
+        const int cols = checkedInt(leafOffsets[j + 1] - leafOffsets[j]);
+        const int fullRank = std::min(rows, cols);
+        const std::size_t denseSize = static_cast<std::size_t>(rows) * cols;
+        int rank = fitTile(rows, cols, tile, tolerance);
+        if (rank < 0 || rank > fullRank)
+          throw std::runtime_error("BLR backend returned a rank outside [0, min(M,N)]");
+        if ((static_cast<std::size_t>(rows) + cols) * rank >= denseSize)
+          rank = fullRank;
+
+        const auto [left, right] = batch.append(index, rows, cols, rank);
+        if (rank == fullRank) {
+          copyRectangle(left, rows, tile, tile_rows, rows, cols, cudaMemcpyDeviceToDevice, stream);
+        } else if (rank > 0) {
+          storeFactors(rows, cols, rank, tile, left, right);
+          // The next fit can resize or overwrite this tile's workspace.
+          checkCuda(cudaStreamSynchronize(stream));
+        }
+      }
+    });
 }
 
 template <class T>
@@ -739,12 +829,11 @@ static inline bool runBlrBenchmark(const BlrOptions& options, std::string_view b
   MPI_Allreduce(MPI_IN_PLACE, norms, 2, MPI_DOUBLE, MPI_SUM, world);
   const double error = norms[1] == 0. ? std::sqrt(norms[0]) : std::sqrt(norms[0] / norms[1]);
 
-  long long localStats[2] = {};
+  long long localStats[2] = {0, static_cast<long long>(blr.U.size() + blr.V.size())};
   double localSvdFlops = 0.;
   for (std::size_t index = 0; index < blr.dims.size(); ++index) {
     const auto [rows, cols, rank] = blr.dims[index];
     localStats[0] += rank < std::min(rows, cols);
-    localStats[1] += blr.U[index].size() + blr.V[index].size();
     if (localCellBegin + static_cast<long long>(index / blr.gridN) != static_cast<long long>(index % blr.gridN))
       localSvdFlops += blockedA.svdFlops(rows, cols, rank, tolerance);
   }

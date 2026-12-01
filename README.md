@@ -183,7 +183,12 @@ the same distributed dense Helmholtz matrix. They compare the BLR matvec with
 the blocked dense result and report construction time and storage. Both keep
 diagonal tiles dense and use dense storage whenever low-rank factors would
 take up at least as much space.
-Compressed tiles store factors `U` and `V` and apply them as `U*V^H`.
+BLR stores factors in flat host `U` and `V` vectors indexed by tile prefixes.
+Construction downloads diagonal tiles individually. Between diagonals,
+each backend packs its off-diagonal factors on the GPU and downloads each
+nonempty factor buffer once. Dense fallback tiles occupy only `U`. The
+compressed matvec applies `U*V^H` with host BLAS, and the blocked dense
+reference uses cuBLAS.
 
 ```sh
 CUDA_VISIBLE_DEVICES=0,1 mpiexec -n 2 ./build/blr_hyacin.app N=2048 leaf_size=256 eps=1e-10 data=Z
