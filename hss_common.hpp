@@ -9,6 +9,7 @@
 #include <random>
 #include <algorithm>
 #include <numeric>
+#include <optional>
 #include <memory>
 #include <functional>
 #include <limits>
@@ -18,6 +19,7 @@
 #include <cassert>
 #include <iomanip>
 #include <iostream>
+#include <fstream>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -215,6 +217,7 @@ public:
   void matVecMul(T X[]) const;
   void matVecMul(T X[], const long long iwork[], T cwork[]) const;
   double solveRelErr(const T X[], const T ref[]);
+  void writeRanksCsv(const std::string& path, int worldRank) const;
 
   // Free the owned communicators before MPI_Finalize.
   void free_all_comms();
@@ -1019,6 +1022,66 @@ inline void HSS<T>::evalMatVecA(DenseMatrix<T>& matA, const Cell cells[]) {
 }
 
 template <class T>
+inline void HSS<T>::writeRanksCsv(const std::string& path, int worldRank) const {
+  if ((1LL << levels) > std::numeric_limits<int>::max() / 2)
+    throw std::overflow_error("HSS rank CSV exceeds the MPI gather count limit");
+
+  std::ofstream csv;
+  if (worldRank == 0) {
+    csv.open(path);
+    if (!csv) throw std::runtime_error("Could not open HSS rank CSV: " + path);
+    csv << "level_from_leaves,cell_index,rank_u,rank_v\n";
+  }
+
+  for (long long level = levels; level >= 0; --level) {
+    const MPI_Comm representatives = prime(level);
+    if (representatives == MPI_COMM_NULL) continue;
+
+    const auto& layout = comm[level];
+    const auto& factors = A[level];
+    const long long nodeCount = 1LL << level;
+    const long long firstCell = nodeCount - 1;
+    const int localCount = static_cast<int>(2 * layout.lenLocal());
+    const int displacement = static_cast<int>(2 * (layout.oGlobal() - firstCell));
+    std::vector<long long> localRanks(localCount);
+    for (long long i = 0; i < layout.lenLocal(); ++i) {
+      const long long j = layout.oLocal() + i;
+      localRanks[2 * i] = factors.UColPrefixes[j + 1] - factors.UColPrefixes[j];
+      localRanks[2 * i + 1] = factors.VColPrefixes[j + 1] - factors.VColPrefixes[j];
+    }
+
+    // Representative rank zero is also world rank zero at every level.
+    const int localRange[] = {localCount, displacement};
+    std::vector<int> ranges, counts, displacements;
+    std::vector<long long> ranks;
+    if (worldRank == 0) {
+      int size = 0;
+      MPI_Comm_size(representatives, &size);
+      ranges.resize(2 * size);
+      counts.resize(size);
+      displacements.resize(size);
+      ranks.resize(2 * nodeCount);
+    }
+    MPI_Gather(localRange, 2, MPI_INT, ranges.data(), 2, MPI_INT, 0, representatives);
+    for (size_t i = 0; i < counts.size(); ++i) {
+      counts[i] = ranges[2 * i];
+      displacements[i] = ranges[2 * i + 1];
+    }
+    MPI_Gatherv(localRanks.data(), localCount, MPI_LONG_LONG, ranks.data(), counts.data(),
+                displacements.data(), MPI_LONG_LONG, 0, representatives);
+
+    if (worldRank == 0)
+      for (long long i = 0; i < nodeCount; ++i)
+        csv << levels - level << ',' << firstCell + i << ',' << ranks[2 * i] << ',' << ranks[2 * i + 1] << '\n';
+  }
+
+  if (worldRank == 0) {
+    csv.close();
+    if (!csv) throw std::runtime_error("Could not write HSS rank CSV: " + path);
+  }
+}
+
+template <class T>
 inline void HSS<T>::allocRHSwork(std::vector<long long>& iwork, std::vector<T>& cwork) const {
   iwork.resize((levels * 4ll) + 4ll);
   long long* lenX = &iwork[0], *lenY = &iwork[levels + 2ll], *locV = &iwork[(levels * 2ll) + 4ll], *locU = &iwork[(levels * 3ll) + 4ll];
@@ -1215,8 +1278,15 @@ static inline void parseHssValue(std::string_view text, T& value) {
   if (consumed != input.size()) throw std::invalid_argument("Invalid numeric argument: " + input);
 }
 
+static inline void parseHssValue(std::string_view text, std::optional<double>& value) {
+  double parsed;
+  parseHssValue(text, parsed);
+  value = parsed;
+}
+
 template <class... T>
-static inline char parseHssArguments(int argc, char* argv[], std::pair<std::string_view, T&>... options) {
+static inline char parseHssArguments(int argc, char* argv[], std::string& csvPath,
+                                    std::pair<std::string_view, T&>... options) {
   char precision = 'Z';
   size_t positional = 0;
   for (int i = 1; i < argc; ++i) {
@@ -1227,6 +1297,11 @@ static inline char parseHssArguments(int argc, char* argv[], std::pair<std::stri
       const auto value = arg.substr(equals + 1);
       if (value != "D" && value != "Z") throw std::invalid_argument("Supported precisions: data=D or data=Z");
       precision = value.front();
+      continue;
+    }
+    if (key == "csv" && equals != std::string_view::npos) {
+      csvPath = arg.substr(equals + 1);
+      if (csvPath.empty()) throw std::invalid_argument("Require a nonempty csv path");
       continue;
     }
     size_t index = 0;
@@ -1247,9 +1322,10 @@ static inline auto hssOption(std::string_view name, T& value) {
   return std::pair<std::string_view, T&>(name, value);
 }
 
-template <class Matrix, class Configure, class Report>
+template <class Matrix, class Configure, class Report, class... MatrixArgs>
 static inline void runHssBenchmark(std::string_view benchmark, long long Nbody, long long leaf_size,
-                            Configure configure, Report report) {
+                            const std::string& csvPath, Configure configure, Report report,
+                            MatrixArgs&&... matrixArgs) {
   using T = typename Matrix::Scalar;
   if (Nbody <= 0 || leaf_size <= 0)
     throw std::invalid_argument("Require positive matrix and leaf sizes");
@@ -1316,7 +1392,8 @@ static inline void runHssBenchmark(std::string_view benchmark, long long Nbody, 
   std::vector<T> X2(lenX, T{});
 
   Helmholtz3D eval(4., 1.E0);
-  Matrix denseA(lenX, Nbody, leafNcclPrime, leafNcclSub, blas.get(), solver.get(), stream.get());
+  Matrix denseA(lenX, Nbody, leafNcclPrime, leafNcclSub, blas.get(), solver.get(), stream.get(),
+                std::forward<MatrixArgs>(matrixArgs)...);
   for (long long i = matA.local_bodies.first; i < matA.local_bodies.second; i += 512ll) {
     for (long long j = 0; j < Nbody; j += 512ll) {
       long long rows = std::min(matA.local_bodies.second - i, 512ll);
@@ -1364,6 +1441,7 @@ static inline void runHssBenchmark(std::string_view benchmark, long long Nbody, 
     hss_report::results(storedScalars, denseScalars, matvecError, constructionTime, compressedMatvecTime, denseMatvecTime);
   }
 
+  if (!csvPath.empty()) matA.writeRanksCsv(csvPath, mpi_rank);
   matA.free_all_comms();
   NCCL_CHECK(ncclCommDestroy(ncclWorld));
   MPI_Comm_free(&world);

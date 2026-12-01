@@ -46,14 +46,8 @@ static T adjointValue(T value) {
 template <class T>
 static void checkCompression(int rows, int cols, int blocks, int rank, ncclComm_t comm,
     cublasHandle_t blas, cusolverDnHandle_t solver, cudaStream_t stream) {
-  TestMatrix<T> matrix(cols * blocks, rows, comm, nullptr, blas, solver, stream);
-  require(matrix.eps == 0. && matrix.K == 200 && matrix.oversampling == 0 &&
-          matrix.power_iters == 0 && matrix.alpha == 1.15, "RSVD defaults must match the benchmark");
+  TestMatrix<T> matrix(cols * blocks, rows, comm, nullptr, blas, solver, stream, rank);
   DenseMatrix<T>& polymorphic = matrix;
-  matrix.K = 8; matrix.alpha = 1.5;
-  polymorphic.iterateTolerance();
-  require(matrix.K == 12, "HSS level hook must dispatch to floor(K*alpha)");
-  matrix.K = rank;
   matrix.eps = std::numeric_limits<double>::quiet_NaN(); // RSVD must never consult eps.
   std::vector<T> original(static_cast<size_t>(rows) * cols * blocks);
   for (int b = 0; b < blocks; ++b) for (int j = 0; j < cols; ++j) for (int i = 0; i < rows; ++i) {
@@ -110,6 +104,33 @@ int main(int argc, char* argv[]) try {
   CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   CUBLAS_CHECK(cublasCreate(&blas)); CUBLAS_CHECK(cublasSetStream(blas, stream));
   CUSOLVER_CHECK(cusolverDnCreate(&solver)); CUSOLVER_CHECK(cusolverDnSetStream(solver, stream));
+  {
+    DenseMatrixCustom<double> defaults(6, 10, comm, nullptr, blas, solver, stream);
+    require(defaults.eps == 0. && defaults.K == 200 && defaults.oversampling == 0 &&
+            defaults.power_iters == 0 && defaults.alpha == 1.15 &&
+            defaults.beta == 200. && defaults.gamma == 0., "RSVD defaults must match the benchmark");
+    defaults.iterateTolerance();
+    require(defaults.K == 230, "The default beta must be used in the rank schedule");
+    DenseMatrixCustom<double> customLeafRank(6, 10, comm, nullptr, blas, solver, stream, 8, 0, 0, 1.25);
+    require(customLeafRank.beta == 8. && customLeafRank.gamma == 0., "The default beta must follow a custom leaf rank");
+    for (int rank : {10, 13, 16}) {
+      customLeafRank.iterateTolerance();
+      require(customLeafRank.K == rank, "The default schedule must round up K at each level");
+    }
+    DenseMatrixCustom<double> shifted(6, 10, comm, nullptr, blas, solver, stream, 8, 0, 0, 1.25, 16.);
+    require(shifted.K == 8 && shifted.gamma == -8., "The shifted model must allow negative gamma");
+    DenseMatrix<double>& shiftedHook = shifted;
+    for (int rank : {12, 17, 24, 32}) {
+      shiftedHook.iterateTolerance();
+      require(shifted.K == rank, "Shifted ranks must be computed from the leaf level and rounded up");
+    }
+    DenseMatrixCustom<double> fitted(6, 10, comm, nullptr, blas, solver, stream,
+                                    350, 0, 0, 0.9484112416962123, -5237.556071552833);
+    for (int rank : {621, 877, 1120, 1350, 1569}) {
+      fitted.iterateTolerance();
+      require(fitted.K == rank, "Negative beta and shifted integer boundaries must agree with the Python fit");
+    }
+  }
   checkCompression<double>(10, 6, 1, 3, comm, blas, solver, stream);
   checkCompression<std::complex<double>>(10, 6, 1, 3, comm, blas, solver, stream); // Tall input.
   checkCompression<double>(6, 10, 1, 3, comm, blas, solver, stream);
@@ -117,8 +138,7 @@ int main(int argc, char* argv[]) try {
   checkCompression<double>(10, 6, 2, 4, comm, blas, solver, stream);
   checkCompression<std::complex<double>>(10, 6, 2, 4, comm, blas, solver, stream); // Overlapping packing of successive blocks.
   {
-    DenseMatrixCustom<std::complex<double>> matrix(6, 10, comm, nullptr, blas, solver, stream);
-    matrix.K = 5; matrix.oversampling = 1;
+    DenseMatrixCustom<std::complex<double>> matrix(6, 10, comm, nullptr, blas, solver, stream, 5, 1);
     std::vector<long long> recipe{6}; std::vector<std::complex<double>> basis;
     bool rejected = false;
     try { matrix.compress(recipe, basis, comm, nullptr); }

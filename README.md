@@ -234,6 +234,19 @@ real benchmark generates the real part of the same Helmholtz kernel. The GESVD a
 Hyacin backends accept `eps` for construction tolerance (default `1e-10`). The
 original positional forms also work, with `data` passed as a named argument.
 
+Pass `csv=path/to/ranks.csv` to export the constructed ranks. MPI rank 0
+writes one row per tree cell with columns `level_from_leaves,cell_index,rank_u,rank_v`.
+Leaves are at level 0 and cell indices are zero-based in the benchmark's
+binary tree. The root has ranks `0,0` because it has no U or V basis. The
+export runs outside the construction and matvec timers.
+
+To plot the U and V ranks and estimate fixed-rank RSVD parameters, run
+`python3 plot_hss_ranks.py ranks.csv -o ranks.png` with Matplotlib installed.
+The script fits an upper envelope of the form `gamma + beta * alpha**level`
+to the maximum U or V rank at each level, excluding the root. It plots the
+measured ranks and the fitted RSVD schedule, and prints the RSVD arguments,
+integer ranks, and rank RMSE against the level maxima.
+
 `DenseMatrix<T>::eps` is public and initialized to `0.`. The benchmark sets it
 before HSS construction. The reported error compares the HSS and dense
 matvec results for one deterministic random right-hand side.
@@ -297,9 +310,12 @@ CUDA_VISIBLE_DEVICES=0,1 mpiexec -n 2 ./build/hss_rsvd.app N=2048 leaf_size=512 
 ```
 
 `K` sets the leaf rank (default 200). `oversampling` and `piters` default to 0,
-and `alpha` defaults to 1.15. At each level transition, the rank parameter
-becomes `floor(double(K) * alpha)`. RSVD keeps the base class's `eps` field
-unused.
+and `alpha` defaults to 1.15 and must be finite and positive. The rank
+schedule is `ceil(gamma + beta * alpha**level)`, where `gamma = leaf_rank - beta`
+and the leaves are at level 0. `beta` defaults to the requested leaf rank `K`,
+which gives `gamma = 0`. An explicit `beta` may have either sign as long as
+each computed rank is a positive integer.
+RSVD reports both `beta` and `gamma` and keeps the base class's `eps` field unused.
 
 RSVD calls `cusolverDnXgesvdr` with `jobu=N`, `jobvt=S` on the original block
 shape, including wide blocks. It preserves the input and computes the compact
