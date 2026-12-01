@@ -70,8 +70,6 @@ static inline void results(double tolerance, ReportOptions reportOptions, long l
 
 }  // namespace blr_report
 
-namespace {
-
 // Both complex types store two adjacent doubles in real, imaginary order.
 static_assert(sizeof(std::complex<double>) == sizeof(cuDoubleComplex));
 static_assert(sizeof(cuDoubleComplex) == 2 * sizeof(double));
@@ -863,5 +861,3 @@ static inline bool runBenchmark(int argc, char* argv[], std::string_view benchma
   if (options.data == 'D') return runBlrBenchmark<Matrix<double>>(options, benchmark);
   return runBlrBenchmark<Matrix<std::complex<double>>>(options, benchmark);
 }
-
-}  // namespace
