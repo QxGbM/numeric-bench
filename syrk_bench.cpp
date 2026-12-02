@@ -48,7 +48,7 @@ template <class T> inline void run(char precision, double eps, int64_t M, int64_
   if constexpr(std::is_same_v<T, std::complex<double>> || std::is_same_v<T, std::complex<float>> || std::is_same_v<T, __half2>) { flops *= uint64_t(4); }
 
   printf("%c-SYRK [M=%ld,N=%ld] [kernel=%s] [eps=%.1le] [kernel_time=%lf ms] [flops=%.6le] [%lf TFlops]\n",
-    precision, M, N, kernel.name(), eps, kernel_time, flops, (1.e-9 * double(flops)) / kernel_time);
+    precision, M, N, kernel.name(), eps, kernel_time, double(flops), (1.e-9 * double(flops)) / kernel_time);
 }
 
 int32_t main(int32_t argc, char* argv[]) try {
