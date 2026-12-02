@@ -2,9 +2,9 @@
 set -eu
 
 # Load the nvhpc-hpcx module before running this script.
-export WORK_DIR="${WORK_DIR:-$HOME/experiments}"
-export TARGET_SM="${TARGET_SM:-86}"
-export MAKE_FLAGS="${MAKE_FLAGS:--j8}"
+export WORK_DIR="${WORK_DIR:-$HOME/gh200_libs}"
+export TARGET_SM="${TARGET_SM:-90}"
+export MAKE_FLAGS="${MAKE_FLAGS:--j}"
 
 mkdir -p -- "$WORK_DIR"
 WORK_DIR=$(CDPATH= cd -- "$WORK_DIR" && pwd -P)
@@ -50,3 +50,4 @@ git clone https://github.com/ecrc/kblas-gpu.git "$kblas_dir"
 build_and_install "$kblas_dir"
 
 printf 'Dependencies installed in %s\n' "$install_prefix"
+set +eu
