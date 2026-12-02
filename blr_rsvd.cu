@@ -85,7 +85,8 @@ public:
     return blrGesvdFlops<T>(rows, cols);
   }
 
-  BLR<T> toBLR(const std::vector<long long>& leafOffsets, long long firstCell, double tolerance) override {
+protected:
+  BLR<T> toBLRImpl(const std::vector<long long>& leafOffsets, long long firstCell, double tolerance) override {
     Workspace work;
     return this->toBLRWith(leafOffsets, firstCell, tolerance,
       [&](int rows, int cols, const DeviceScalar* tile, double eps) {

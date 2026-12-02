@@ -50,12 +50,13 @@ int main() try {
   require(std::string(std::getenv("NCCL_MULTI_RANK_GPU_ENABLE")) == "1", "Multi-rank helper must enable NCCL GPU oversubscription");
   LIBRARY_CHECK(ncclSuccess);
   expect_failure(ncclInvalidArgument);
-  // At fixed N, doubling M must double only the rectangular work.
-  const double base = gesvd_flops(100., 10., 1.);
-  const double taller = gesvd_flops(200., 10., 1.);
-  require(std::abs((taller - base) - 40000.) < 1.e-9, "GESVD work must scale linearly with M");
-  require(gesvd_flops(100., 10., 4.) == 4. * base, "Complex work scaling");
-  require(std::isfinite(gesvd_flops(1.e9, 1.e6, 4.)), "Flop estimate must avoid integer overflow");
+  require(gesvd_right_flops(3., 3., 1.) == 270., "Square right-only GESVD uses direct bidiagonalization");
+  require(gesvd_both_flops(3., 3., 1.) == 468., "Square two-sided GESVD includes the left basis");
+  require(gesvd_right_flops(12., 3., 1.) == 468., "Tall right-only GESVD uses QR first");
+  require(gesvd_both_flops(12., 3., 1.) == 1080., "Tall two-sided GESVD includes the thin Q backtransformation");
+  require(gesvd_right_flops(12., 3., 4.) == 1872., "Complex right-only GESVD scaling");
+  require(gesvd_both_flops(12., 3., 4.) == 4320., "Complex two-sided GESVD scaling");
+  require(std::isfinite(gesvd_both_flops(1.e9, 1.e6, 4.)), "Flop estimate must avoid integer overflow");
   static_assert(benchmark_flop_factor<double> == 1.);
   static_assert(benchmark_flop_factor<cuDoubleComplex> == 4.);
   static_assert(benchmark_flop_factor<std::complex<double>> == 4.);

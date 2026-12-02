@@ -87,9 +87,10 @@ restore the input before each call, exclude copy time, and average over
 `kernel_runs` using events on the MAGMA queue's CUDA stream. The driver's
 internal workspace setup remains part of each timed call. Both the MAGMA return
 status and every batch member's `info` are checked after each call.
-The reported `flops` and GFlops use a GESVD-equivalent estimate summed over the
-batch, `batchN * gesvd_flops(max(M,N), min(M,N), scalar_factor)`; actual Jacobi
-work depends on convergence, and this strided driver does not expose sweep counts.
+The reported `flops` and GFlops use a two-sided GESVD-equivalent estimate summed
+over the batch, `batchN * gesvd_both_flops(max(M,N), min(M,N), scalar_factor)`.
+Actual Jacobi work depends on convergence, and this strided driver does not
+expose sweep counts.
 
 On the RTX A5000, MAGMA 2.10's default complex block-size tuning can exceed
 available shared memory for some shapes, including `M=128 N=64 data=Z`.
@@ -153,10 +154,18 @@ for MAGMA via `lib/pkgconfig`. Set the prefix before configuring, for example wi
 to select a separate KBLAS installation. The package supplies its CUDA, BLAS,
 OpenMP, and MAGMA dependencies.
 
-GESVD throughput uses the conventional estimate
-`4*M*N^2 + 8*N^3 + 9*N^2` for real arithmetic, scaled by four for complex
-arithmetic. This replaces the incorrect `M^2*N` term. These are algorithmic
-estimates; bidiagonal QR work depends on convergence and vendor implementation.
+GESVD throughput for `JOBU=N, JOBVT=S` uses the right-only reference estimate.
+For `m >= n`, the benchmark takes the smaller of the direct and QR-first
+[Golub–Reinsch work estimates](https://icl.utk.edu/files/publications/2018/icl-utk-1341-2018.pdf#page=20).
+The two-sided estimate uses `JOBU=O` or `S` and `JOBVT=S`.
+
+| Singular vectors | Direct bidiagonalization | QR first |
+| --- | --- | --- |
+| Right only | `4*m*n^2 + 6*n^3` | `2*m*n^2 + (28/3)*n^3` |
+| Both thin bases | `12*m*n^2 + (16/3)*n^3` | `6*m*n^2 + 16*n^3` |
+
+The counts use real arithmetic and a fourfold factor for complex runs.
+Bidiagonal QR work depends on convergence and vendor implementation.
 
 CUDA runtime, cuBLAS, cuSOLVER, and NCCL failures report the failing call and source
 location and cause a nonzero exit. Solver `info` values and MAGMA statuses are
@@ -254,8 +263,8 @@ For both RSVD backends, `eps=1` accepts the selected rank for every nonzero
 off-diagonal tile whose factors save storage and meet the backend's rank
 limits. Diagonal tiles stay dense.
 
-BLR reports total and maximum per-rank GESVD-equivalent FLOPs outside the
-timers. The estimate counts each off-diagonal factorization, including tiles
+BLR reports total and maximum per-rank two-sided GESVD-equivalent FLOPs outside
+the timers. The estimate counts each off-diagonal factorization, including tiles
 that fall back to dense storage afterward. KBLAS uses the padded dimensions
 passed to its batched solver. Tiles that bypass factorization contribute zero.
 
@@ -305,10 +314,17 @@ HSS reports estimated GESVD-equivalent FLOPs for the U and V compression
 passes. `GESVD-equiv FLOPs sum` adds the work across MPI ranks, and
 `GESVD-equiv FLOPs max` is the largest total assigned to any one rank.
 The estimate uses each backend's constructed block dimensions and the same
-GESVD work model for all three. At each level, the U pass counts a
+two-sided GESVD work model for all three. At each level, the U pass counts a
 `sum(Vrow)`-by-`Urow` SVD per cell, and the V pass counts a
 `sum(Ucol)`-by-`Vrow` SVD per cell after U truncation. Only representative
 ranks contribute SVD work. The counters run outside the timers.
+
+For HSS and BLR, `Compression max (s)` is the largest per-rank total wall time
+inside `compress()` and `toBLR()`, respectively. It includes factor formation,
+copies, and any communication those calls perform. HSS also reports
+`Communication max (s)` for the largest per-rank total wall time inside
+`adjointA()` and `redistribute()` combined, including their local work. Each
+timed call synchronizes its CUDA stream at entry and exit.
 
 All benchmarks require MPI and a Hyacin installation built with NCCL. The
 distributed dense, BLR, and HSS benchmarks use MPI for process startup and

@@ -79,7 +79,7 @@ int32_t run(int64_t M, int64_t N, double eps, const matrix_kernel::Kernel& kerne
     kernel_time += milliseconds;
   }
   kernel_time /= double(kernel_runs);
-  double flops = gesvd_flops(double(M), double(N), vendor_flop_factor<T>);
+  const double flops = gesvd_right_flops(double(M), double(N), vendor_flop_factor<T>);
   printf("CUSOLVER-%cGESVD [M=%ld,N=%ld] [kernel=%s] [err=%.12le] [rank=%ld] [kernel_time=%lf ms] [%lf GFlops]\n",
     vendor_precision<T>, M, N, kernel.name(), err, rank, kernel_time, (1.e-6 * double(flops)) / kernel_time);
 

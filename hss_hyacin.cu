@@ -44,8 +44,9 @@ public:
     return hssGesvdFlops<T>(rows, cols);
   }
 
-  void compress(std::vector<long long>& recipe, std::vector<T>& basis,
-                ncclComm_t ncclPrime, ncclComm_t ncclSub) override {
+protected:
+  void compressImpl(std::vector<long long>& recipe, std::vector<T>& basis,
+                    ncclComm_t ncclPrime, ncclComm_t ncclSub) override {
     if (!std::isfinite(this->eps) || this->eps < 0.)
       throw std::invalid_argument("DenseMatrix::eps must be finite and nonnegative");
     thrust::device_vector<double> singularValues;

@@ -54,7 +54,7 @@ template <class ReportOptions>
 static inline void results(double tolerance, ReportOptions reportOptions, long long leafCells,
                            long long minCellsPerRank, long long maxCellsPerRank, long long compressedTiles,
                            unsigned long long stored, unsigned long long dense, double error,
-                           double constructionTime, double compressedMatvecTime, double denseMatvecTime,
+                           double constructionTime, double compressionTime, double compressedMatvecTime, double denseMatvecTime,
                            double totalSvdFlops, double maxRankSvdFlops) {
   std::ostringstream storagePercent;
   storagePercent << std::fixed << std::setprecision(2) << 100. * stored / dense;
@@ -66,6 +66,7 @@ static inline void results(double tolerance, ReportOptions reportOptions, long l
   field("Scalars stored", stored, " / ", dense, " (", storagePercent.str(), "%)");
   field("Matvec relative err", error);
   field("Construction time (s)", constructionTime);
+  field("Compression max (s)", compressionTime);
   field("Compressed matvec (s)", compressedMatvecTime);
   field("Dense matvec (s)", denseMatvecTime);
   field("GESVD-equiv FLOPs sum", totalSvdFlops);
@@ -81,12 +82,14 @@ static_assert(sizeof(cuDoubleComplex) == 2 * sizeof(double));
 template <class T>
 constexpr bool blrComplex = std::is_same_v<T, std::complex<double>>;
 
-// Same GESVD work estimate used by the vendor benchmark, in real FLOPs.
+// Two thin bases (JOBU=O/S, JOBVT=S). Use the cheaper Golub-Reinsch reference
+// path of direct bidiagonalization or QR followed by SVD of R.
 template <class T>
 static inline double blrGesvdFlops(int rows, int cols) {
   const double m = std::max(rows, cols), n = std::min(rows, cols);
   const double scalarFactor = blrComplex<T> ? 4. : 1.;
-  return scalarFactor * (4. * m * n * n + 8. * n * n * n + 9. * n * n);
+  const double mn2 = m * n * n, n3 = n * n * n;
+  return scalarFactor * std::min(12. * mn2 + (16. / 3.) * n3, 6. * mn2 + 16. * n3);
 }
 
 template <class T>
@@ -351,12 +354,14 @@ public:
   void matVec(const std::vector<long long>& leafOffsets, long long firstCell,
               const T* x, T* localY) const;
   // Consumes the dense tile storage after building the BLR matrix.
-  virtual BLR<T> toBLR(const std::vector<long long>& leafOffsets, long long firstCell, double tolerance);
+  BLR<T> toBLR(const std::vector<long long>& leafOffsets, long long firstCell, double tolerance);
+  double compressionTime() const { return compressionSeconds; }
   double svdFlops(int rows, int cols, int, double) const { return blrGesvdFlops<T>(rows, cols); }
   virtual ~BlockedDense() = default;
   void reportOptions() const {}
 
 protected:
+  virtual BLR<T> toBLRImpl(const std::vector<long long>& leafOffsets, long long firstCell, double tolerance);
   // The first callback fits a tile; the second stores factors only if they save space.
   template <class FitTile, class StoreFactors>
   BLR<T> toBLRWith(const std::vector<long long>& leafOffsets, long long firstCell, double tolerance,
@@ -367,6 +372,7 @@ protected:
   const cublasHandle_t blas;
   const cusolverDnHandle_t solver;
   const cudaStream_t stream;
+  double compressionSeconds = 0.;
 };
 
 template <class T>
@@ -524,6 +530,16 @@ BLR<T> BlockedDense<T>::toBLRWith(const std::vector<long long>& leafOffsets, lon
 
 template <class T>
 BLR<T> BlockedDense<T>::toBLR(const std::vector<long long>& leafOffsets, long long firstCell, double tolerance) {
+  checkCuda(cudaStreamSynchronize(stream));
+  const double start = MPI_Wtime();
+  auto result = toBLRImpl(leafOffsets, firstCell, tolerance);
+  checkCuda(cudaStreamSynchronize(stream));
+  compressionSeconds += MPI_Wtime() - start;
+  return result;
+}
+
+template <class T>
+BLR<T> BlockedDense<T>::toBLRImpl(const std::vector<long long>& leafOffsets, long long firstCell, double tolerance) {
   thrust::device_vector<DeviceScalar> svdInput;
   SvdWorkspace<T> scratch;
   return toBLRWith(leafOffsets, firstCell, tolerance,
@@ -822,16 +838,16 @@ static inline bool runBlrBenchmark(const BlrOptions& options, std::string_view b
 
   double totalSvdFlops = 0.;
   MPI_Reduce(&localSvdFlops, &totalSvdFlops, 1, MPI_DOUBLE, MPI_SUM, 0, world);
-  const double localMaxima[] = {blockedTime, compressionTime, blrTime, localSvdFlops};
-  double maxima[4];
-  MPI_Reduce(localMaxima, maxima, 4, MPI_DOUBLE, MPI_MAX, 0, world);
+  const double localMaxima[] = {blockedTime, compressionTime, blrTime, localSvdFlops, blockedA.compressionTime()};
+  double maxima[5];
+  MPI_Reduce(localMaxima, maxima, 5, MPI_DOUBLE, MPI_MAX, 0, world);
 
   if (mpi_rank == 0) {
     const long long denseScalars = Nbody * Nbody;
     blr_report::problem(benchmark, mpi_size, Nbody, leaf_size, options.data, options.kernel.name());
     blr_report::results(tolerance, [&] { blockedA.reportOptions(); }, Nleaf,
                         cellsPerRank, cellsPerRank + (remainder != 0), stats[0], stats[1], denseScalars,
-                        error, maxima[1], maxima[2], maxima[0], totalSvdFlops, maxima[3]);
+                        error, maxima[1], maxima[4], maxima[2], maxima[0], totalSvdFlops, maxima[3]);
   }
 
   return std::isfinite(error);

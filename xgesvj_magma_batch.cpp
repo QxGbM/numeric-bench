@@ -170,9 +170,9 @@ int run(int64_t M, int64_t N, int64_t batchN, double eps, const matrix_kernel::K
     kernel_time += milliseconds;
   }
   kernel_time /= double(kernel_runs);
-  // GESVD-equivalent work for comparison with the other SVD benchmarks.
+  // Two-sided GESVD-equivalent work for the two thin bases returned by GESVJ.
   // Actual Jacobi work depends on sweeps, which the strided driver does not expose.
-  const double flops = double(batchN) * gesvd_flops(double(std::max(M, N)), double(k), vendor_flop_factor<T>);
+  const double flops = double(batchN) * gesvd_both_flops(double(std::max(M, N)), double(k), vendor_flop_factor<T>);
   const auto rank_bounds = std::minmax_element(ranks.begin(), ranks.end());
   const double mean_rank = double(std::accumulate(ranks.begin(), ranks.end(), int64_t(0))) / double(batchN);
   std::printf("MAGMA-%cGESVJ-BATCH [M=%ld,N=%ld,batchN=%ld] [kernel=%s] [eps=%.3le] [err_USVH=%.12le] "

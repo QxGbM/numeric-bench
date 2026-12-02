@@ -65,8 +65,9 @@ public:
     return hssGesvdFlops<T>(rows, cols);
   }
 
-  void compress(std::vector<long long>& recipe, std::vector<T>& basis,
-                ncclComm_t ncclPrime, ncclComm_t ncclSub) override {
+protected:
+  void compressImpl(std::vector<long long>& recipe, std::vector<T>& basis,
+                    ncclComm_t ncclPrime, ncclComm_t ncclSub) override {
     if (K <= 0 || oversampling < 0 || power_iters < 0)
       throw std::invalid_argument("RSVD requires positive K and nonnegative oversampling/power_iters");
     // Deliberately do not consult DenseMatrix::eps or read the singular values.

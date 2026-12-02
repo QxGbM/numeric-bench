@@ -38,12 +38,17 @@ inline cublasStatus_t vendor_gram(cublasHandle_t h, int n, int m, const std::com
     reinterpret_cast<const cuDoubleComplex*>(A), lda, &zero, reinterpret_cast<cuDoubleComplex*>(C), n);
 }
 
-// Conventional Golub-Reinsch work estimate, M >= N. Bidiagonal QR work
-// depends on convergence, so this is an estimate rather than a hardware count.
-// The rectangular term is M*N^2; no M-by-M left-vector work is requested.
-// Complex arithmetic uses the usual four-real-flop scaling.
-inline double gesvd_flops(double m, double n, double scalar_factor) {
-  return scalar_factor * (4. * m * n * n + 8. * n * n * n + 9. * n * n);
+// Leading-order Golub-Reinsch estimates for M >= N. Use the cheaper reference
+// path of direct bidiagonalization or QR followed by SVD of R. Bidiagonal QR
+// work depends on convergence. Complex arithmetic uses fourfold scaling.
+inline double gesvd_right_flops(double m, double n, double scalar_factor) {
+  const double mn2 = m * n * n, n3 = n * n * n;
+  return scalar_factor * std::min(4. * mn2 + 6. * n3, 2. * mn2 + (28. / 3.) * n3);
+}
+
+inline double gesvd_both_flops(double m, double n, double scalar_factor) {
+  const double mn2 = m * n * n, n3 = n * n * n;
+  return scalar_factor * std::min(12. * mn2 + (16. / 3.) * n3, 6. * mn2 + 16. * n3);
 }
 
 // Vendor benchmark storage is already FP64; no mixed-precision conversions.

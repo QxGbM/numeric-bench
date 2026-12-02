@@ -114,7 +114,8 @@ public:
     return batchRank(tolerance) > 0 ? blrGesvdFlops<double>(tile_rows, tile_cols) : 0.;
   }
 
-  BLR<double> toBLR(const std::vector<long long>& offsets, long long firstCell, double eps) override {
+protected:
+  BLR<double> toBLRImpl(const std::vector<long long>& offsets, long long firstCell, double eps) override {
     if (gridM > 0 && A.empty())
       throw std::logic_error("BlockedDense tile storage has already been consumed");
     if (!std::isfinite(eps) || eps < 0.)

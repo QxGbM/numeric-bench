@@ -60,13 +60,16 @@ static inline void problem(std::string_view benchmark, int ranks, long long orde
 }
 
 static inline void results(unsigned long long stored, unsigned long long dense, double error,
-                           double constructionTime, double compressedMatvecTime, double denseMatvecTime,
+                           double constructionTime, double compressionTime, double communicationTime,
+                           double compressedMatvecTime, double denseMatvecTime,
                            double totalSvdFlops, double maxRankSvdFlops) {
   std::ostringstream storagePercent;
   storagePercent << std::fixed << std::setprecision(2) << 100. * stored / dense;
   field("Scalars stored", stored, " / ", dense, " (", storagePercent.str(), "%)");
   field("Matvec relative err", error);
   field("Construction time (s)", constructionTime);
+  field("Compression max (s)", compressionTime);
+  field("Communication max (s)", communicationTime);
   field("Compressed matvec (s)", compressedMatvecTime);
   field("Dense matvec (s)", denseMatvecTime);
   field("GESVD-equiv FLOPs sum", totalSvdFlops);
@@ -86,6 +89,11 @@ static inline void checkHssStatus(Status status, Status success, const char* cal
 #define CUSOLVER_CHECK(call) checkHssStatus((call), CUSOLVER_STATUS_SUCCESS, #call, __FILE__, __LINE__)
 #define NCCL_CHECK(call) checkHssStatus((call), ncclSuccess, #call, __FILE__, __LINE__)
 
+static inline double synchronizedTime(cudaStream_t stream) {
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  return MPI_Wtime();
+}
+
 template <class T>
 constexpr bool hssComplex = std::is_same_v<T, std::complex<double>>;
 
@@ -98,12 +106,14 @@ constexpr cudaDataType hssCudaType = hssComplex<T> ? CUDA_C_64F : CUDA_R_64F;
 template <class T>
 constexpr size_t hssDoublesPerScalar = sizeof(T) / sizeof(double);
 
-// Same GESVD work estimate used by the vendor benchmark, in real FLOPs.
+// Two thin bases (JOBU=O/S, JOBVT=S). Use the cheaper Golub-Reinsch reference
+// path of direct bidiagonalization or QR followed by SVD of R.
 template <class T>
 static inline double hssGesvdFlops(long long rows, long long cols) {
   const double m = std::max(rows, cols), n = std::min(rows, cols);
   const double scalarFactor = hssComplex<T> ? 4. : 1.;
-  return scalarFactor * (4. * m * n * n + 8. * n * n * n + 9. * n * n);
+  const double mn2 = m * n * n, n3 = n * n * n;
+  return scalarFactor * std::min(12. * mn2 + (16. / 3.) * n3, 6. * mn2 + 16. * n3);
 }
 
 template <class T>
@@ -115,6 +125,10 @@ protected:
   cublasHandle_t blas;
   cusolverDnHandle_t solver;
   cudaStream_t stream;
+  double compressionSeconds = 0., communicationSeconds = 0.;
+
+  virtual void compressImpl(std::vector<long long>& recipe, std::vector<T>& basis,
+                            ncclComm_t ncclPrime, ncclComm_t ncclSub);
 
   template <class CompressBlock>
   void compressWith(std::vector<long long>& recipe, std::vector<T>& basis,
@@ -132,8 +146,10 @@ public:
               cublasHandle_t blas, cusolverDnHandle_t solver, cudaStream_t stream);
   void matVecA(const DenseMatrix& matA, T* B, ncclComm_t ncclPrime, ncclComm_t ncclSub) const;
   void adjointA(long long localN, ncclComm_t ncclPrime, ncclComm_t ncclSub);
-  virtual void compress(std::vector<long long>& recipe, std::vector<T>& basis,
+  void compress(std::vector<long long>& recipe, std::vector<T>& basis,
                 ncclComm_t ncclPrime, ncclComm_t ncclSub);
+  double compressionTime() const { return compressionSeconds; }
+  double communicationTime() const { return communicationSeconds; }
   virtual double svdFlops(long long rows, long long cols) const { return hssGesvdFlops<T>(rows, cols); }
   // Each new replica group contains complete old groups, including their representatives.
   void redistribute(long long localM, ncclComm_t ncclPrimeOld, ncclComm_t ncclPrimeNew, ncclComm_t ncclSubNew);
@@ -372,7 +388,8 @@ struct SvdWorkspace {
 
 template <class T>
 static inline int compressBlock(cusolverDnHandle_t solver, cublasHandle_t blas, double eps, int rows, int cols,
-                                HssDeviceScalar<T>* block, SvdWorkspace<T>& scratch, thrust::device_vector<HssDeviceScalar<T>>& basis, cudaStream_t stream) {
+                                HssDeviceScalar<T>* block, SvdWorkspace<T>& scratch, thrust::device_vector<HssDeviceScalar<T>>& basis,
+                                cudaStream_t stream) {
   using DeviceScalar = HssDeviceScalar<T>;
   const bool wide = rows < cols;
   const int m = std::max(rows, cols), n = std::min(rows, cols);
@@ -502,6 +519,7 @@ inline void DenseMatrix<T>::matVecA(const DenseMatrix& matA, T* B, ncclComm_t nc
 
 template <class T>
 inline void DenseMatrix<T>::adjointA(long long localN, ncclComm_t ncclPrime, ncclComm_t ncclSub) {
+  const double start = synchronizedTime(stream);
   if (ncclPrime != nullptr) {
     thrust::device_vector<long long> newOffsets(rowOffsets.size());
     allGatherRowOffsets(newOffsets, localN, prime_rank, ncclPrime, stream);
@@ -561,11 +579,20 @@ inline void DenseMatrix<T>::adjointA(long long localN, ncclComm_t ncclPrime, ncc
     A.resize((rowOffsets[prime_rank + 1] - rowOffsets[prime_rank]) * N);
     bcastDevice(deviceData(A), hssDoublesPerScalar<T> * A.size(), ncclDouble, ncclSub, stream);
   }
+  communicationSeconds += synchronizedTime(stream) - start;
 }
 
 template <class T>
 inline void DenseMatrix<T>::compress(std::vector<long long>& recipe, std::vector<T>& basis,
-                           ncclComm_t ncclPrime, ncclComm_t ncclSub) {
+                                     ncclComm_t ncclPrime, ncclComm_t ncclSub) {
+  const double start = synchronizedTime(stream);
+  compressImpl(recipe, basis, ncclPrime, ncclSub);
+  compressionSeconds += synchronizedTime(stream) - start;
+}
+
+template <class T>
+inline void DenseMatrix<T>::compressImpl(std::vector<long long>& recipe, std::vector<T>& basis,
+                                         ncclComm_t ncclPrime, ncclComm_t ncclSub) {
   if (!std::isfinite(eps) || eps < 0.)
     throw std::invalid_argument("DenseMatrix::eps must be finite and nonnegative");
   std::unique_ptr<SvdWorkspace<T>> scratch;
@@ -647,6 +674,7 @@ inline void DenseMatrix<T>::compressWith(std::vector<long long>& recipe, std::ve
 
 template <class T>
 inline void DenseMatrix<T>::redistribute(long long localM, ncclComm_t ncclPrimeOld, ncclComm_t ncclPrimeNew, ncclComm_t ncclSubNew) {
+  const double start = synchronizedTime(stream);
   int primeRankNew;
   auto rowOffsetsNew = gatherRowOffsets(localM, ncclPrimeNew, ncclSubNew, primeRankNew, stream);
   assert(rowOffsets.back() == rowOffsetsNew.back());
@@ -671,6 +699,7 @@ inline void DenseMatrix<T>::redistribute(long long localM, ncclComm_t ncclPrimeO
     rowOffsets = std::move(rowOffsetsNew);
     prime_rank = primeRankNew;
   }
+  communicationSeconds += synchronizedTime(stream) - start;
 }
 
 template <class T>
@@ -1458,9 +1487,11 @@ static inline void runHssBenchmark(std::string_view benchmark, long long Nbody, 
   MPI_Reduce(&localScalars, &storedScalars, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, world);
 
   const double localSvdFlops = countLocalHssSvdFlops(matA, denseA);
-  double totalSvdFlops = 0., maxRankSvdFlops = 0.;
+  double totalSvdFlops = 0.;
   MPI_Reduce(&localSvdFlops, &totalSvdFlops, 1, MPI_DOUBLE, MPI_SUM, 0, world);
-  MPI_Reduce(&localSvdFlops, &maxRankSvdFlops, 1, MPI_DOUBLE, MPI_MAX, 0, world);
+  const double localMaxima[] = {localSvdFlops, denseA.compressionTime(), denseA.communicationTime()};
+  double maxima[3];
+  MPI_Reduce(localMaxima, maxima, 3, MPI_DOUBLE, MPI_MAX, 0, world);
 
   if (mpi_rank == 0) {
     int mpi_size = 1;
@@ -1468,8 +1499,8 @@ static inline void runHssBenchmark(std::string_view benchmark, long long Nbody, 
     const auto denseScalars = static_cast<unsigned long long>(Nbody) * Nbody;
     hss_report::problem(benchmark, mpi_size, Nbody, leaf_size, hssComplex<T> ? 'Z' : 'D', kernel.name());
     report(denseA);
-    hss_report::results(storedScalars, denseScalars, matvecError, constructionTime,
-                        compressedMatvecTime, denseMatvecTime, totalSvdFlops, maxRankSvdFlops);
+    hss_report::results(storedScalars, denseScalars, matvecError, constructionTime, maxima[1], maxima[2],
+                        compressedMatvecTime, denseMatvecTime, totalSvdFlops, maxima[0]);
   }
 
   if (!csvPath.empty()) matA.writeRanksCsv(csvPath, mpi_rank);

@@ -35,7 +35,8 @@ public:
   BlockedDenseCustom(const BlockedDenseCustom&) = delete;
   BlockedDenseCustom& operator=(const BlockedDenseCustom&) = delete;
 
-  BLR<T> toBLR(const std::vector<long long>& leafOffsets, long long firstCell, double tolerance) override {
+protected:
+  BLR<T> toBLRImpl(const std::vector<long long>& leafOffsets, long long firstCell, double tolerance) override {
     thrust::device_vector<double> singularValues;
     thrust::device_vector<DeviceScalar> basis;
     auto result = this->toBLRWith(leafOffsets, firstCell, tolerance,
