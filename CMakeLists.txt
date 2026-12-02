@@ -7,6 +7,10 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
+# CMake before 3.29 does not read the install prefix from the environment.
+if(NOT DEFINED CMAKE_INSTALL_PREFIX AND DEFINED ENV{CMAKE_INSTALL_PREFIX})
+  set(CMAKE_INSTALL_PREFIX "$ENV{CMAKE_INSTALL_PREFIX}" CACHE PATH "Installation prefix")
+endif()
 
 project("examples" LANGUAGES CXX)
 # CUDAHOSTCXX takes precedence during CMake's first CUDA compiler detection.
@@ -21,15 +25,21 @@ if(NOT CMAKE_CUDA_HOST_COMPILER STREQUAL CMAKE_CXX_COMPILER)
   message(FATAL_ERROR "The C++ and CUDA host compilers must match. Configure a fresh build directory with CMAKE_CXX_COMPILER.")
 endif()
 
-set(ENV{PKG_CONFIG_PATH} "$ENV{PKG_CONFIG_PATH}:~/cmake_install/lib/pkgconfig")
+list(PREPEND CMAKE_PREFIX_PATH "${CMAKE_INSTALL_PREFIX}")
 find_package(PkgConfig REQUIRED)
-find_package(Hyacin REQUIRED PATHS "~/cmake_install/lib/cmake")
+find_package(Hyacin REQUIRED HINTS "${CMAKE_INSTALL_PREFIX}/lib/cmake")
 find_package(BLAS REQUIRED)
 find_package(MPI REQUIRED COMPONENTS CXX)
+if("$ENV{PKG_CONFIG_PATH}" STREQUAL "")
+  set(ENV{PKG_CONFIG_PATH} "${CMAKE_INSTALL_PREFIX}/lib/pkgconfig")
+else()
+  set(ENV{PKG_CONFIG_PATH} "${CMAKE_INSTALL_PREFIX}/lib/pkgconfig:$ENV{PKG_CONFIG_PATH}")
+endif()
 pkg_check_modules(MAGMA REQUIRED magma)
 
-set(magma_PREFIX ~/cmake_install)
-find_package(kblasgpu REQUIRED CONFIG PATHS "~/cmake_install" PATH_SUFFIXES "lib/cmake/kblasgpu" "lib64/cmake/kblasgpu")
+set(magma_PREFIX "${CMAKE_INSTALL_PREFIX}")
+find_package(kblasgpu REQUIRED CONFIG PATHS "${CMAKE_INSTALL_PREFIX}"
+  PATH_SUFFIXES "lib/cmake/kblasgpu" "lib64/cmake/kblasgpu")
 
 set(cpp_sources
   syrk_bench.cpp xgeqp3_magma.cpp xgesvd_cusolver.cpp xgesvdr_cusolver.cpp xgesvj_magma_batch.cpp xgersvd_kblas_batch.cpp

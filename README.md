@@ -145,10 +145,13 @@ left-basis rotation and final `A^T*U`; convergence-dependent inner Jacobi work i
 not counted exactly.
 
 CMake requires the installed `kblasgpu` package and links this benchmark through
-`KBLASGPU::kblasgpu`. Its default search path is
-`~/cmake_install/lib64/cmake/kblasgpu`; use `-Dkblasgpu_DIR=/path/to/package` to
-select another installation. The package supplies its CUDA, BLAS, OpenMP, and
-MAGMA dependencies.
+`KBLASGPU::kblasgpu`. CMake looks under `CMAKE_INSTALL_PREFIX` for KBLAS in
+`lib/cmake/kblasgpu` or `lib64/cmake/kblasgpu`, for Hyacin in `lib/cmake`, and
+for MAGMA via `lib/pkgconfig`. Set the prefix before configuring, for example with
+`export CMAKE_INSTALL_PREFIX="$HOME/cmake_install"`, or pass
+`-DCMAKE_INSTALL_PREFIX=/path/to/prefix`. Use `-Dkblasgpu_DIR=/path/to/package`
+to select a separate KBLAS installation. The package supplies its CUDA, BLAS,
+OpenMP, and MAGMA dependencies.
 
 GESVD throughput uses the conventional estimate
 `4*M*N^2 + 8*N^3 + 9*N^2` for real arithmetic, scaled by four for complex
