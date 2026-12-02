@@ -3,7 +3,7 @@
 
 int32_t main(int32_t argc, char* argv[]) try {
   MPI_Init(&argc, &argv);
-  if (argc != 1) throw std::invalid_argument("Usage: mpiexec -n <ranks> bootstrap_check.app");
+  parseBenchmarkArguments(argc, argv);
   int32_t world_rank, world_size, local_rank; ncclUniqueId id;
   bootstrap_mpi(world_rank, local_rank, world_size, id);
 

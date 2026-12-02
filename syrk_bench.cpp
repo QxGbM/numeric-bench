@@ -1,7 +1,6 @@
 
 #include <hyacin_common.hpp>
 #include <iostream>
-#include <chrono>
 
 template <class T>
 void syrk_hyac(const hyacinHandle_t* handle, double eps, int32_t M, int32_t N, const T* A, int32_t lda, T* R, int32_t ldr) {
@@ -20,67 +19,60 @@ void syrk_hyac(const hyacinHandle_t* handle, double eps, int32_t M, int32_t N, c
   LIBRARY_CHECK(cudaFreeAsync(vexp, handle->cudaStream)); LIBRARY_CHECK(cudaFreeAsync(C, handle->cudaStream));
 }
 
-template <class T> inline void run(char prec, double eps, int64_t M, int64_t N) {
+template <class T> inline void run(char precision, double eps, int64_t M, int64_t N, const matrix_kernel::Kernel& kernel) {
   std::vector<T> matA(M * N);
-  matrix_generator<T>(1., M, N).generate_block(512, 512, &matA[0], M);
+  matrix_generator<T>(M, N).generate_block(512, 512, &matA[0], M, kernel);
 
-  /* Timed region start */
-  auto host_start = std::chrono::high_resolution_clock::now();
-
-  T* d_A = nullptr, * d_X = nullptr;
-  LIBRARY_CHECK(cudaMalloc((void**)(&d_A), M * N * sizeof(T)));
-  LIBRARY_CHECK(cudaMalloc((void**)(&d_X), N * N * sizeof(T)));
-  LIBRARY_CHECK(cudaMemcpy(d_A, matA.data(), M * N * sizeof(T), cudaMemcpyHostToDevice));
+  T* dA = nullptr, * dX = nullptr;
+  LIBRARY_CHECK(cudaMalloc((void**)(&dA), M * N * sizeof(T)));
+  LIBRARY_CHECK(cudaMalloc((void**)(&dX), N * N * sizeof(T)));
+  LIBRARY_CHECK(cudaMemcpy(dA, matA.data(), M * N * sizeof(T), cudaMemcpyHostToDevice));
 
   hyacinHandle_t handle{};
   hyacinCreate(&handle);
 
-  syrk_hyac(&handle, eps, M, N, d_A, M, d_X, N);
+  syrk_hyac(&handle, eps, M, N, dA, M, dX, N);
   hyacinSync_TimerSegments(&handle, nullptr, 0);
 
-  for (int32_t i = 0; i < kernel_runs; ++i)
-    syrk_hyac(&handle, eps, M, N, d_A, M, d_X, N);
+  for (int32_t run = 0; run < kernel_runs; ++run)
+    syrk_hyac(&handle, eps, M, N, dA, M, dX, N);
 
-  double eventMs[2]{ 'D', 'R' }; hyacinSync_TimerSegments(&handle, eventMs, 2);
-  double kernel_time = eventMs[0] + eventMs[1];
+  double segment_ms[2]{ 'D', 'R' }; hyacinSync_TimerSegments(&handle, segment_ms, 2);
+  double kernel_time = segment_ms[0] + segment_ms[1];
   hyacinDestroy(&handle);
-  LIBRARY_CHECK(cudaFree(d_A));
-  LIBRARY_CHECK(cudaFree(d_X));
+  LIBRARY_CHECK(cudaFree(dA));
+  LIBRARY_CHECK(cudaFree(dX));
 
-  /* Timed region end */
-  std::chrono::duration<double, std::milli> host_wtime = std::chrono::high_resolution_clock::now() - host_start;
-  double duration = host_wtime.count(); kernel_time /= double(kernel_runs);
+  kernel_time /= double(kernel_runs);
   uint64_t flops = uint64_t(N + 1) * uint64_t(N) * uint64_t(M);
   if constexpr(std::is_same_v<T, std::complex<double>> || std::is_same_v<T, std::complex<float>> || std::is_same_v<T, __half2>) { flops *= uint64_t(4); }
 
-  printf("%c-SYRK [M=%ld,N=%ld] [eps=%.1le] [host=%lf ms] [kernel=%lf ms] [%lf TFlops]\n",
-    prec, M, N, eps, duration, kernel_time, (1.e-9 * double(flops)) / kernel_time);
+  printf("%c-SYRK [M=%ld,N=%ld] [kernel=%s] [eps=%.1le] [kernel_time=%lf ms] [flops=%.6le] [%lf TFlops]\n",
+    precision, M, N, kernel.name(), eps, kernel_time, flops, (1.e-9 * double(flops)) / kernel_time);
 }
 
 int32_t main(int32_t argc, char* argv[]) try {
-  char prec = 'D';
+  char precision = 'D';
   int64_t M = 2048, N = 2048;
   double eps = 1.e-12;
 
-  for (int32_t i = 1; i < argc; ++i) {
-    if (std::strncmp(argv[i], "M=", 2) == 0) { std::sscanf(argv[i], "M=%ld", &M); }
-    else if (std::strncmp(argv[i], "N=", 2) == 0) { std::sscanf(argv[i], "N=%ld", &N); }
-    else if (std::strncmp(argv[i], "data=", 5) == 0) { std::sscanf(argv[i], "data=%c", &prec); }
-    else if (std::strncmp(argv[i], "eps=", 4) == 0) { std::sscanf(argv[i], "eps=%lf", &eps); }
-    else if (!parse_hyacin_environment_argument(argv[i])) { std::cerr << "Ignored parameter: " << argv[i] << std::endl; }
-  }
+  matrix_kernel::Kernel kernel;
+  parseBenchmarkArguments(argc, argv, benchmarkPrecision(precision, "DSHZCJ"), benchmarkKernel(kernel),
+    benchmarkDimension("M", M), benchmarkDimension("N", N),
+    benchmarkOption("eps", eps, 0.),
+    parse_hyacin_environment_argument);
   set_hyacin_environment("HYACIN_CREATE_TIMER", "1");
 
   LIBRARY_CHECK(cudaSetDevice(0));
   LIBRARY_CHECK(cudaDeviceReset());
 
-  switch(prec) {
-    case 'D': run<double>(prec, eps, M, N); break;
-    case 'S': run<float>(prec, eps, M, N); break;
-    case 'H': run<__half>(prec, eps, M, N); break;
-    case 'Z': run<std::complex<double>>(prec, eps, M, N); break;
-    case 'C': run<std::complex<float>>(prec, eps, M, N); break;
-    case 'J': run<__half2>(prec, eps, M, N); break;
+  switch(precision) {
+    case 'D': run<double>(precision, eps, M, N, kernel); break;
+    case 'S': run<float>(precision, eps, M, N, kernel); break;
+    case 'H': run<__half>(precision, eps, M, N, kernel); break;
+    case 'Z': run<std::complex<double>>(precision, eps, M, N, kernel); break;
+    case 'C': run<std::complex<float>>(precision, eps, M, N, kernel); break;
+    case 'J': run<__half2>(precision, eps, M, N, kernel); break;
     default: break;
   }
 

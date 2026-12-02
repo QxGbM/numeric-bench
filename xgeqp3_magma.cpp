@@ -2,7 +2,6 @@
 #include <vendor_common.hpp>
 #include <magma_v2.h>
 #include <iostream>
-#include <chrono>
 
 inline void check_magma_info(magma_int_t info, const char* routine) {
   if (info != 0) throw std::runtime_error(std::string(routine) + " returned status/info=" + std::to_string(info));
@@ -63,16 +62,7 @@ double check_answer_lra(int32_t rank, int32_t M, int32_t N, const T* A, int32_t 
 }
 
 template <class T>
-int32_t run(int32_t argc, char* argv[]) {
-  int64_t M = 2048, N = 2048;
-  double eps = 1.e-12;
-  for (int32_t i = 1; i < argc; ++i) {
-    if (std::strncmp(argv[i], "M=", 2) == 0) { std::sscanf(argv[i], "M=%ld", &M); }
-    else if (std::strncmp(argv[i], "N=", 2) == 0) { std::sscanf(argv[i], "N=%ld", &N); }
-    else if (std::strncmp(argv[i], "eps=", 4) == 0) { std::sscanf(argv[i], "eps=%le", &eps); }
-    else if (std::strncmp(argv[i], "data=", 5) == 0) {}
-    else { std::cerr << "Ignored parameter: " << argv[i] << std::endl; }
-  }
+int32_t run(int64_t M, int64_t N, double eps, const matrix_kernel::Kernel& kernel) {
   if (M <= 0 || N <= 0 || eps < 0. || !std::isfinite(eps)) throw std::invalid_argument("Require M,N > 0 and finite eps >= 0");
   N = std::min(M, N);
 
@@ -80,7 +70,7 @@ int32_t run(int32_t argc, char* argv[]) {
   check_magma_info(magma_init(), "magma_init");
 
   magma_queue_t queue = nullptr; magma_queue_create(0, &queue);
-  cublasHandle_t cublasH = magma_queue_get_cublas_handle(queue);
+  cublasHandle_t blas = magma_queue_get_cublas_handle(queue);
   cudaStream_t stream = magma_queue_get_cuda_stream(queue);
 
   T* dA, *dC; double* dR;
@@ -88,10 +78,7 @@ int32_t run(int32_t argc, char* argv[]) {
   std::vector<magma_int_t> jpvt(N, 0);
 
   std::vector<T> matA(M * N), matB(M * N);
-  matrix_generator<T>(1., M, N).generate_block(512, 512, &matA[0], M);
-
-  /* Timed region start */
-  auto host_start = std::chrono::high_resolution_clock::now();
+  matrix_generator<T>(M, N).generate_block(512, 512, &matA[0], M, kernel);
 
   int64_t Lwork = geqp3_workspace<T>(M, N, queue); magma_int_t info;
   LIBRARY_CHECK(cudaMalloc((void**)&dA, M * N * sizeof(T)));
@@ -110,13 +97,13 @@ int32_t run(int32_t argc, char* argv[]) {
   int64_t rank = 0; while (rank < N && s0 < norms_sum[rank]) { ++rank; }
 
   T one(1.), zero(0.);
-  if (rank > 0 && rank < N) LIBRARY_CHECK(vendor_trsm(cublasH, rank, N - rank, &one, dA, M, &dA[rank * M]));
+  if (rank > 0 && rank < N) LIBRARY_CHECK(vendor_trsm(blas, rank, N - rank, &one, dA, M, &dA[rank * M]));
   vendor_laset(MagmaFull, rank, rank, zero, one, dA, M, queue);
   LIBRARY_CHECK(cudaStreamSynchronize(stream));
 
   LIBRARY_CHECK(cudaMemcpy(&matB[0], dA, M * N * sizeof(T), cudaMemcpyDeviceToHost));
-  double nrm = vendor_fnorm(M, N, &matA[0], M);
-  double err = nrm == 0. ? std::numeric_limits<double>::quiet_NaN() : std::sqrt(check_answer_lra(rank, M, N, matA.data(), M, jpvt.data(), matB.data(), M) / nrm);
+  double norm = vendor_fnorm(M, N, &matA[0], M);
+  double err = norm == 0. ? std::numeric_limits<double>::quiet_NaN() : std::sqrt(check_answer_lra(rank, M, N, matA.data(), M, jpvt.data(), matB.data(), M) / norm);
 
   LIBRARY_CHECK(cudaMemcpy(dA, &matA[0], M * N * sizeof(T), cudaMemcpyHostToDevice));
   std::fill(jpvt.begin(), jpvt.end(), 0);
@@ -133,7 +120,7 @@ int32_t run(int32_t argc, char* argv[]) {
     LIBRARY_CHECK(cudaEventRecord(start, stream));
     LIBRARY_CHECK(cudaEventSynchronize(start)); // Order the start before MAGMA's internal queue.
     vendor_geqp3(M, N, dA, M, jpvt.data(), tau.data(), dC, Lwork, dR, &info);
-    if (rank > 0 && rank < N) LIBRARY_CHECK(vendor_trsm(cublasH, rank, N - rank, &one, dA, M, &dA[rank * M]));
+    if (rank > 0 && rank < N) LIBRARY_CHECK(vendor_trsm(blas, rank, N - rank, &one, dA, M, &dA[rank * M]));
     vendor_laset(MagmaFull, rank, rank, zero, one, dA, M, queue);
     LIBRARY_CHECK(cudaEventRecord(stop, stream));
     LIBRARY_CHECK(cudaStreamSynchronize(stream));
@@ -144,12 +131,9 @@ int32_t run(int32_t argc, char* argv[]) {
   }
   kernel_time /= double(kernel_runs);
 
-  /* Timed region end */
-  std::chrono::duration<double, std::milli> host_wtime = std::chrono::high_resolution_clock::now() - host_start;
-  double duration = host_wtime.count();
   double flops = interpolative_flops(double(M), double(N), double(rank), vendor_flop_factor<T>);
-  printf("MAGMA-%cGEQP3 [M=%ld,N=%ld] [eps=%.1le] [err=%.12le] [rank=%ld] [host=%lf ms] [kernel=%lf ms] [%lf GFlops]\n",
-    vendor_precision<T>, M, N, eps, err, rank, duration, kernel_time, (1.e-6 * flops) / kernel_time);
+  printf("MAGMA-%cGEQP3 [M=%ld,N=%ld] [kernel=%s] [eps=%.1le] [err=%.12le] [rank=%ld] [kernel_time=%lf ms] [flops=%.6le] [%lf GFlops]\n",
+    vendor_precision<T>, M, N, kernel.name(), eps, err, rank, kernel_time, flops, (1.e-6 * flops) / kernel_time);
 
   LIBRARY_CHECK(cudaFree(dA));
   LIBRARY_CHECK(cudaFree(dC));
@@ -166,11 +150,15 @@ int32_t run(int32_t argc, char* argv[]) {
 
 int32_t main(int32_t argc, char* argv[]) try {
   char precision = 'D';
-  for (int32_t i = 1; i < argc; ++i)
-    if (std::strncmp(argv[i], "data=", 5) == 0) precision = argv[i][5];
+  int64_t M = 2048, N = 2048;
+  double eps = 1.e-12;
+  matrix_kernel::Kernel kernel;
+  parseBenchmarkArguments(argc, argv, benchmarkPrecision(precision, "DZ"), benchmarkKernel(kernel),
+    benchmarkDimension("M", M), benchmarkDimension("N", N),
+    benchmarkOption("eps", eps, 0.));
   switch (precision) {
-    case 'D': return run<double>(argc, argv);
-    case 'Z': return run<std::complex<double>>(argc, argv);
+    case 'D': return run<double>(M, N, eps, kernel);
+    case 'Z': return run<std::complex<double>>(M, N, eps, kernel);
     default: throw std::invalid_argument("Supported precisions: data=D or data=Z");
   }
 } catch (const std::exception& error) {

@@ -99,12 +99,37 @@ int main(int argc, char* argv[]) try {
   check_storage<__half2>();
   check_storage<std::complex<double>>();
   check_storage<std::complex<float>>();
+  const matrix_kernel::Helmholtz helmholtz;
+  require(helmholtz(0.) == std::complex<double>(1., 0.), "Helmholtz diagonal");
+  require_close(helmholtz.real(0.5), -2. * std::cos(2.), "Default Helmholtz real part");
+  require_close(helmholtz(0.5).imag(), 2. * std::sin(2.), "Default Helmholtz imaginary part");
+  matrix_kernel::Kernel kernel;
+  require(std::string_view(kernel.name()) == "Helmholtz" && kernel(0.5) == helmholtz(0.5), "Default kernel selection");
+  require(kernel.parseArgument("wave_number=0"), "Wave number override");
+  require(kernel(0.5) == std::complex<double>(-2., 0.),
+          "Zero wave number must yield the real Laplace kernel");
+  require(kernel.parseArgument("kernel=Gaussian") && std::string_view(kernel.name()) == "Gauss",
+          "Gaussian selector must accept a capital G prefix");
+  require_close(kernel.real(0.5), std::exp(-0.5), "Default Gaussian length scale");
+  require(kernel.parseArgument("length_scale=1"), "Gaussian length scale override");
+  require_close(kernel.real(0.5), std::exp(-0.125), "Gaussian denominator after override");
+  require(kernel(0.5) == std::complex<double>(kernel.real(0.5), 0.), "Gaussian complex entry must have zero imaginary part");
+  require(kernel(0.) == std::complex<double>(1., 0.), "Gaussian diagonal");
+  const auto evaluate = [](double distance) { return std::complex<double>(2. + distance, -distance); };
+  std::vector<std::complex<double>> full(6 * 5);
+  std::vector<double> local(2 * 2);
+  matrix_generator<std::complex<double>>(6, 5).generate_block(2, 3, full.data(), 6, evaluate);
+  matrix_generator<double>(6, 5).generate_block(2, 3, local.data(), 2, evaluate, 1, 1, 2, 2);
+  for (int j = 0; j < 2; ++j)
+    for (int i = 0; i < 2; ++i)
+      require(local[i + 2 * j] == full[(i + 2) + 6 * (j + 3)].real(),
+              "Custom evaluation must agree for full and distributed blocks");
   std::vector<std::complex<double>> reference(8 * 4);
   std::vector<cuDoubleComplex> cuda_values(reference.size());
   std::vector<__half2> half_values(reference.size());
-  matrix_generator<std::complex<double>>(1., 8, 4).generate_block(8, 4, reference.data(), 8);
-  matrix_generator<cuDoubleComplex>(1., 8, 4).generate_block(8, 4, cuda_values.data(), 8);
-  matrix_generator<__half2>(1., 8, 4).generate_block(8, 4, half_values.data(), 8);
+  matrix_generator<std::complex<double>>(8, 4).generate_block(8, 4, reference.data(), 8);
+  matrix_generator<cuDoubleComplex>(8, 4).generate_block(8, 4, cuda_values.data(), 8);
+  matrix_generator<__half2>(8, 4).generate_block(8, 4, half_values.data(), 8);
   for (size_t i = 0; i < reference.size(); ++i) {
     require(conv<std::complex<double>>(cuda_values[i]) == reference[i], "Shared generator must preserve CUDA complex values");
     require(conv<std::complex<double>>(half_values[i]) == conv<std::complex<double>>(conv<__half2>(reference[i])),

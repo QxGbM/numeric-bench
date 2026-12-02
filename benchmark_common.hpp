@@ -1,5 +1,7 @@
 #pragma once
 
+#include <matrix_kernel.hpp>
+
 // Infrastructure shared by the Hyacin benchmarks and vendor comparisons.
 // HSS intentionally remains independent of these benchmark headers.
 #include <cuda_runtime.h>
@@ -21,8 +23,67 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
+
+template <class T>
+static inline auto benchmarkOption(std::string_view name, T& target,
+                                   std::common_type_t<T> minimum = std::numeric_limits<T>::lowest(),
+                                   std::common_type_t<T> maximum = std::numeric_limits<T>::max()) {
+  return [=, &target](std::string_view key, std::string_view value) {
+    if (key != name) return false;
+    const std::string input(value);
+    std::size_t consumed = 0;
+    if constexpr (std::is_floating_point_v<T>) {
+      const double parsed = std::stod(input, &consumed);
+      if (consumed != input.size() || !std::isfinite(parsed) || parsed < minimum || parsed > maximum)
+        return false;
+      target = static_cast<T>(parsed);
+    } else {
+      const auto parsed = std::stoll(input, &consumed);
+      if (consumed != input.size() || parsed < minimum || parsed > maximum) return false;
+      target = static_cast<T>(parsed);
+    }
+    return true;
+  };
+}
+
+static inline auto benchmarkDimension(std::string_view name, int64_t& target) {
+  return benchmarkOption(name, target, 1, std::numeric_limits<int32_t>::max());
+}
+
+static inline auto benchmarkPrecision(char& target, std::string_view supported) {
+  return [&target, supported](std::string_view key, std::string_view value) {
+    if (key != "data" || value.size() != 1 || supported.find(value.front()) == std::string_view::npos)
+      return false;
+    target = value.front();
+    return true;
+  };
+}
+
+static inline auto benchmarkKernel(matrix_kernel::Kernel& kernel) {
+  return [&kernel](std::string_view key, std::string_view value) { return kernel.parseOption(key, value); };
+}
+
+template <class... Options>
+static inline void parseBenchmarkArguments(int argc, char* argv[], Options... options) {
+  for (int i = 1; i < argc; ++i) {
+    if constexpr (sizeof...(Options) > 0) {
+      const std::string_view argument(argv[i]);
+      const auto equals = argument.find('=');
+      if (equals != std::string_view::npos) {
+        const auto key = argument.substr(0, equals), value = argument.substr(equals + 1);
+        try {
+          if ((options(key, value) || ...)) continue;
+        } catch (const std::invalid_argument&) {
+        } catch (const std::out_of_range&) {
+        }
+      }
+    }
+    std::fprintf(stderr, "Ignored parameter: %s\n", argv[i]);
+  }
+}
 
 template <class T> constexpr bool benchmark_is_complex = false;
 template <class R> constexpr bool benchmark_is_complex<std::complex<R>> = true;
@@ -67,7 +128,6 @@ inline void check_solver_info(int* device_info, cudaStream_t stream, const char*
 using blas_int = int; // LP64 for blas
 const int32_t kernel_runs = 3;
 static_assert(kernel_runs > 0, "kernel_runs must be positive");
-inline double kernel_time = 0., rep_time = 0., comm_time = 0.;
 
 // Leading-order real-operation equivalents, independent of storage precision.
 template <class T> constexpr double benchmark_flop_factor =
@@ -93,18 +153,17 @@ inline double randomized_svd_flops(double m, double n, double l, double p, doubl
 template <class T> struct matrix_generator {
   int64_t gM, gN;
   std::vector<double> bodies;
-  const double w;
-  matrix_generator(double w, int64_t M, int64_t N) : gM(M), gN(N), bodies(int64_t(3) * (M + N)), w(w) {
+  matrix_generator(int64_t M, int64_t N) : gM(M), gN(N), bodies(int64_t(3) * (M + N)) {
     int64_t nbodies = M + N;
-    const double phi = 2.39996322972865332223; // golden angle in radians
-    const double rx = 100., ry = 10., rz = 10., dn = 2. / double((nbodies - int64_t(1)) ?: int64_t(1));
+    const double phi = 2.39996322972865332223, m_pi2 = 6.28318530717958647693; // golden angle in radians, 2 * M_PI
+    const double step = 2. / std::max(int64_t(1), nbodies - 1);
     for (int64_t i = 0; i < nbodies; ++i) {
-      double di = double(i);
-      double x = 1. - (di * dn);  // x goes from -r to r.
+      double di = std::fmod(phi * double(i), m_pi2);
+      double x = 1. - (step * double(i));  // x goes from -r to r.
       double radius = std::sqrt(1. - std::min(1., x * x)); // radius at x
-      bodies[i * 3] = x * rx;
-      bodies[i * 3 + 1] = radius * std::cos(di * phi) * ry;
-      bodies[i * 3 + 2] = radius * std::sin(di * phi) * rz;
+      bodies[i * 3] = x;
+      bodies[i * 3 + 1] = radius * std::cos(di);
+      bodies[i * 3 + 2] = radius * std::sin(di);
     }
 
     auto get_bounds = [](const double* bodies, int64_t nbodies, double R[], double C[]) {
@@ -150,12 +209,9 @@ template <class T> struct matrix_generator {
     }
   }
 
-  inline double eval_real(double d) { return d == 0. ? w : std::cos(w * d) / d; }
-  inline std::complex<double> eval_complex(double d) { return std::complex<double>(eval_real(d), d == 0. ? 0. : std::sin(-w * d) / d); }
-  //inline double eval_real(double d) { return d == 0. ? w : std::exp((-d * d) / w); }
-  //inline std::complex<double> eval_complex(double d) { return std::complex<double>(eval_real(d), 0.); }
-
-  void generate_block(int32_t mb, int32_t nb, T* A, int32_t lda, int32_t grid_row = 0, int32_t grid_col = 0, int32_t tile_m = 1, int32_t tile_n = 1) {
+  template <class Evaluate = matrix_kernel::Helmholtz>
+  void generate_block(int32_t mb, int32_t nb, T* A, int32_t lda, const Evaluate& evaluate = {},
+                      int32_t grid_row = 0, int32_t grid_col = 0, int32_t tile_m = 1, int32_t tile_n = 1) {
     int64_t row_offset = int64_t(grid_row) * int64_t(mb), col_offset = int64_t(grid_col) * int64_t(nb);
     for (int64_t iA = row_offset, y = 0; iA < gM; iA = row_offset + int64_t(tile_m) * (y += int64_t(mb))) {
       int64_t rows = std::min(gM - iA, int64_t(mb));
@@ -169,10 +225,12 @@ template <class T> struct matrix_generator {
             double diff_x = bodies[i_loc] - pt_j[0];
             double diff_y = bodies[i_loc + int64_t(1)] - pt_j[1];
             double diff_z = bodies[i_loc + int64_t(2)] - pt_j[2];
-            double d = std::sqrt(diff_x * diff_x + diff_y * diff_y + diff_z * diff_z);
+            double d = std::hypot(diff_x, diff_y, diff_z);
             int64_t k = (i + y) + (j + x) * int64_t(lda);
-            if constexpr(benchmark_is_complex<T>)
-            { A[k] = benchmark_from_complex<T>(eval_complex(d)); } else { A[k] = T(eval_real(d)); }
+            if constexpr (benchmark_is_complex<T>)
+              A[k] = benchmark_from_complex<T>(std::complex<double>(evaluate(d)));
+            else
+              A[k] = T(matrix_kernel::evaluateReal(evaluate, d));
           }
         }
       }

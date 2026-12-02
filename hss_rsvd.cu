@@ -111,8 +111,8 @@ public:
 
 template <class T>
 static void runBenchmark(long long Nbody, long long leaf_size, int rank_leaves, int oversampling,
-                         int power_iters, std::optional<double> beta, double gamma, const std::string& csvPath) {
-  runHssBenchmark<DenseMatrixCustom<T>>("HSS cuSOLVER RSVD", Nbody, leaf_size, csvPath,
+                         int power_iters, std::optional<double> beta, double gamma, const std::string& csvPath, const matrix_kernel::Kernel& kernel) {
+  runHssBenchmark<DenseMatrixCustom<T>>("HSS cuSOLVER RSVD", Nbody, leaf_size, csvPath, kernel,
     [](DenseMatrixCustom<T>&) {},
     [rank_leaves](const DenseMatrixCustom<T>& matrix) {
       hss_report::field("Leaf rank", rank_leaves);
@@ -131,15 +131,16 @@ static void runBenchmark(int argc, char* argv[]) {
   std::optional<double> beta;
   double gamma = 0.;
   std::string csvPath;
-  const char precision = parseHssArguments(argc, argv, csvPath,
+  matrix_kernel::Kernel kernel;
+  const char precision = parseHssArguments(argc, argv, csvPath, kernel,
     hssOption("N", Nbody), hssOption("leaf_size", leaf_size), hssOption("K", rank_leaves), hssOption("oversampling", oversampling),
     hssOption("piters", power_iters), hssOption("beta", beta), hssOption("gamma", gamma));
   if (rank_leaves <= 0 || oversampling < 0 || power_iters < 0)
     throw std::invalid_argument("Require positive K and nonnegative oversampling and piters");
   if ((beta && !std::isfinite(*beta)) || !std::isfinite(gamma))
     throw std::invalid_argument("Require finite beta and gamma");
-  if (precision == 'D') runBenchmark<double>(Nbody, leaf_size, rank_leaves, oversampling, power_iters, beta, gamma, csvPath);
-  else runBenchmark<std::complex<double>>(Nbody, leaf_size, rank_leaves, oversampling, power_iters, beta, gamma, csvPath);
+  if (precision == 'D') runBenchmark<double>(Nbody, leaf_size, rank_leaves, oversampling, power_iters, beta, gamma, csvPath, kernel);
+  else runBenchmark<std::complex<double>>(Nbody, leaf_size, rank_leaves, oversampling, power_iters, beta, gamma, csvPath, kernel);
 }
 
 } // namespace

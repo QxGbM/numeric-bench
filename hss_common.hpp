@@ -1,5 +1,7 @@
 #pragma once
 
+#include <matrix_kernel.hpp>
+
 #include <complex>
 #include <vector>
 #include <array>
@@ -47,12 +49,14 @@ static inline void field(std::string_view label, const Values&... values) {
   (std::cout << ... << values) << '\n';
 }
 
-static inline void problem(std::string_view benchmark, int ranks, long long order, long long leafSize, char data) {
+static inline void problem(std::string_view benchmark, int ranks, long long order, long long leafSize, char data,
+                           const char* kernel) {
   field("Benchmark", benchmark);
   field("MPI ranks", ranks);
   field("Matrix order", order);
   field("Leaf size", leafSize);
   field("Data", data);
+  field("Kernel", kernel);
 }
 
 static inline void results(unsigned long long stored, unsigned long long dense, double error,
@@ -1192,52 +1196,30 @@ inline void HSS<T>::free_all_comms() {
   mpi_communicators.clear();
 }
 
-class Helmholtz3D {
-public:
-  double k;
-  double singularity;
-  Helmholtz3D(double wave_number, double s) : k(wave_number), singularity(1. / s) {}
-  std::complex<double> operator()(double d) const {
-    if (d == 0.)
-      return std::complex<double>(singularity, 0.);
-    else
-      return std::complex<double>(-std::cos(k * d), std::sin(k * d)) / d;
-  }
-};
-
 using Point = std::array<double, 3>;
 
 static inline void mesh_sphere(Point* bodies, long long nbodies) {
-  const double phi = 2.39996322972865332223; // golden angle in radians
+  const double phi = 2.39996322972865332223, m_pi2 = 6.28318530717958647693; // golden angle in radians, 2 * M_PI
   const double step = 2. / std::max(1LL, nbodies - 1);
-  for (int64_t i = 0; i < nbodies; ++i) {
-    double di = double(i);
-    double x = 1. - (di * step);  // x goes from -r to r.
+  for (long long i = 0; i < nbodies; ++i) {
+    double di = std::fmod(phi * double(i), m_pi2);
+    double x = 1. - (step * double(i));  // x goes from -r to r.
     double radius = std::sqrt(1. - std::min(1., x * x)); // radius at x
-    bodies[i] = {x, radius * std::cos(di * phi), radius * std::sin(di * phi)};
+    bodies[i] = {x, radius * std::cos(di), radius * std::sin(di)};
   }
 }
 
 template <class T, class Evaluate>
-static inline void fillHelmholtzBlock(long long m, long long n, const Point* bi, const Point* bj,
-                                     T* Aij, Evaluate evaluate) {
+static inline void gen_matrix(const Evaluate& evaluate, long long m, long long n,
+                              const Point* bi, const Point* bj, T* Aij) {
   for (long long j = 0; j < n; ++j)
     for (long long i = 0; i < m; ++i) {
       const double distance = std::hypot(bi[i][0] - bj[j][0], bi[i][1] - bj[j][1], bi[i][2] - bj[j][2]);
-      Aij[i + j*m] = evaluate(distance);
+      if constexpr (std::is_same_v<T, double>)
+        Aij[i + j * m] = matrix_kernel::evaluateReal(evaluate, distance);
+      else
+        Aij[i + j * m] = evaluate(distance);
     }
-}
-
-static inline void gen_matrix(const Helmholtz3D& eval, long long m, long long n,
-                              const Point* bi, const Point* bj, std::complex<double>* Aij) {
-  fillHelmholtzBlock(m, n, bi, bj, Aij, eval);
-}
-
-static inline void gen_matrix(const Helmholtz3D& eval, long long m, long long n,
-                              const Point* bi, const Point* bj, double* Aij) {
-  fillHelmholtzBlock(m, n, bi, bj, Aij, [&](double distance) {
-    return distance == 0. ? eval.singularity : -std::cos(eval.k * distance) / distance;
-  });
 }
 
 static inline void cellBounds(const Point* begin, const Point* end, Point& radii) {
@@ -1327,12 +1309,13 @@ static inline void parseHssValue(std::string_view text, std::optional<double>& v
 }
 
 template <class... T>
-static inline char parseHssArguments(int argc, char* argv[], std::string& csvPath,
+static inline char parseHssArguments(int argc, char* argv[], std::string& csvPath, matrix_kernel::Kernel& kernel,
                                     std::pair<std::string_view, T&>... options) {
   char precision = 'Z';
   size_t positional = 0;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
+    if (kernel.parseArgument(arg)) continue;
     const auto equals = arg.find('=');
     const auto key = arg.substr(0, equals);
     if (key == "data" && equals != std::string_view::npos) {
@@ -1366,7 +1349,8 @@ static inline auto hssOption(std::string_view name, T& value) {
 
 template <class Matrix, class Configure, class Report, class... MatrixArgs>
 static inline void runHssBenchmark(std::string_view benchmark, long long Nbody, long long leaf_size,
-                            const std::string& csvPath, Configure configure, Report report,
+                            const std::string& csvPath, const matrix_kernel::Kernel& kernel,
+                            Configure configure, Report report,
                             MatrixArgs&&... matrixArgs) {
   using T = typename Matrix::Scalar;
   if (Nbody <= 0 || leaf_size <= 0)
@@ -1433,7 +1417,6 @@ static inline void runHssBenchmark(std::string_view benchmark, long long Nbody, 
   std::vector<T> X1(lenX, T{});
   std::vector<T> X2(lenX, T{});
 
-  Helmholtz3D eval(4., 1.E0);
   Matrix denseA(lenX, Nbody, leafNcclPrime, leafNcclSub, blas.get(), solver.get(), stream.get(),
                 std::forward<MatrixArgs>(matrixArgs)...);
   for (long long i = matA.local_bodies.first; i < matA.local_bodies.second; i += 512ll) {
@@ -1441,7 +1424,7 @@ static inline void runHssBenchmark(std::string_view benchmark, long long Nbody, 
       long long rows = std::min(matA.local_bodies.second - i, 512ll);
       long long cols = std::min(Nbody - j, 512ll);
       std::vector<T> A(rows * cols);
-      gen_matrix(eval, rows, cols, body.data() + i, body.data() + j, A.data());
+      gen_matrix(kernel, rows, cols, body.data() + i, body.data() + j, A.data());
       denseA.AijSetBlock(rows, cols, i, j, A.data(), rows);
     }
   }
@@ -1483,7 +1466,7 @@ static inline void runHssBenchmark(std::string_view benchmark, long long Nbody, 
     int mpi_size = 1;
     MPI_Comm_size(world, &mpi_size);
     const auto denseScalars = static_cast<unsigned long long>(Nbody) * Nbody;
-    hss_report::problem(benchmark, mpi_size, Nbody, leaf_size, hssComplex<T> ? 'Z' : 'D');
+    hss_report::problem(benchmark, mpi_size, Nbody, leaf_size, hssComplex<T> ? 'Z' : 'D', kernel.name());
     report(denseA);
     hss_report::results(storedScalars, denseScalars, matvecError, constructionTime,
                         compressedMatvecTime, denseMatvecTime, totalSvdFlops, maxRankSvdFlops);

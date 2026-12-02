@@ -23,19 +23,12 @@ int validation_rank(const std::vector<double>& sortedS, double eps) {
 int run(int argc, char* argv[]) {
   int64_t M = 256, N = 256, K = 64, batchN = 16, seed = 0;
   double eps = 1.e-12;
-  char data = 'D';
-  for (int i = 1; i < argc; ++i) {
-    if (std::strncmp(argv[i], "M=", 2) == 0) std::sscanf(argv[i], "M=%ld", &M);
-    else if (std::strncmp(argv[i], "N=", 2) == 0) std::sscanf(argv[i], "N=%ld", &N);
-    else if (std::strncmp(argv[i], "K=", 2) == 0) std::sscanf(argv[i], "K=%ld", &K);
-    else if (std::strncmp(argv[i], "batchN=", 7) == 0) std::sscanf(argv[i], "batchN=%ld", &batchN);
-    else if (std::strncmp(argv[i], "eps=", 4) == 0) std::sscanf(argv[i], "eps=%le", &eps);
-    else if (std::strncmp(argv[i], "seed=", 5) == 0) std::sscanf(argv[i], "seed=%ld", &seed);
-    else if (std::strncmp(argv[i], "data=", 5) == 0) data = argv[i][5];
-    else std::cerr << "Ignored parameter: " << argv[i] << '\n';
-  }
-  if (data != 'D')
-    throw std::invalid_argument("KBLAS GERSVD supports real S/D only; this FP64 benchmark requires data=D (no data=Z API)");
+  char precision = 'D';
+  matrix_kernel::Kernel kernel;
+  parseBenchmarkArguments(argc, argv, benchmarkPrecision(precision, "D"), benchmarkKernel(kernel),
+    benchmarkDimension("M", M), benchmarkDimension("N", N),
+    benchmarkDimension("K", K), benchmarkDimension("batchN", batchN),
+    benchmarkOption("eps", eps, 0.), benchmarkOption("seed", seed, 0, std::numeric_limits<unsigned int>::max()));
   const int64_t intLimit = std::numeric_limits<int>::max();
   if (M <= 0 || M > intLimit || N <= 0 || N > intLimit || K <= 0 || K > std::min(M, N) || K == N ||
       batchN <= 0 || batchN > std::numeric_limits<int>::max() || eps < 0. || !std::isfinite(eps) ||
@@ -71,7 +64,7 @@ int run(int argc, char* argv[]) {
 
   // One generated M-by-(N*batchN) matrix; each N-column block is one batch member.
   std::vector<double> matA(elements);
-  matrix_generator<double>(1., M, N * batchN).generate_block(512, 512, matA.data(), M);
+  matrix_generator<double>(M, N * batchN).generate_block(512, 512, matA.data(), M, kernel);
   double *dA = nullptr, *dU = nullptr, *dV = nullptr, *dS = nullptr;
   LIBRARY_CHECK(cudaMalloc((void**)(&dA), bytes));
   LIBRARY_CHECK(cudaMalloc((void**)(&dU), int64_t(strideU) * batchN * sizeof(double)));
@@ -96,11 +89,11 @@ int run(int argc, char* argv[]) {
   LIBRARY_CHECK(cudaMalloc((void**)(&validationU), strideU * sizeof(double)));
   LIBRARY_CHECK(cudaMalloc((void**)(&validationV), strideV * sizeof(double)));
   LIBRARY_CHECK(cudaMemcpyAsync(dA, matA.data(), bytes, cudaMemcpyHostToDevice, stream));
-  double norm = 0., error = 0.;
+  double norm = 0., err = 0.;
   LIBRARY_CHECK(vendor_norm(blas, elements, dA, 1, &norm));
   auto square = [](long double value) { return value * value; };
   long double discardedEnergy = 0.;
-  const double one = 1., minusOne = -1.;
+  const double one = 1., minus_one = -1.;
   for (int64_t b = 0; b < batchN; ++b) {
     const double* S = singularValues.data() + b * strideS;
     for (int j = 0; j < K; ++j)
@@ -127,20 +120,20 @@ int run(int argc, char* argv[]) {
     }
     // KBLAS returns U and V=A^T*U. S is already absorbed into V: B=U*V^T.
     LIBRARY_CHECK(vendor_gemm(blas, CUBLAS_OP_N, CUBLAS_OP_T, M, N, rank,
-      &minusOne, validationU, M, validationV, N, &one, dA + b * strideA, M));
+      &minus_one, validationU, M, validationV, N, &one, dA + b * strideA, M));
   }
-  LIBRARY_CHECK(vendor_norm(blas, elements, dA, 1, &error));
-  error = norm == 0. ? 0. : error / norm;
-  const double energyError = norm == 0. ? 0. : std::sqrt(discardedEnergy) / norm;
-  if (!std::isfinite(error)) throw std::runtime_error("KBLAS reconstruction produced a nonfinite residual");
+  LIBRARY_CHECK(vendor_norm(blas, elements, dA, 1, &err));
+  err = norm == 0. ? 0. : err / norm;
+  const double err_energy = norm == 0. ? 0. : std::sqrt(discardedEnergy) / norm;
+  if (!std::isfinite(err)) throw std::runtime_error("KBLAS reconstruction produced a nonfinite residual");
   LIBRARY_CHECK(cudaFree(validationV));
   LIBRARY_CHECK(cudaFree(validationU));
 
   cudaEvent_t start, stop;
   LIBRARY_CHECK(cudaEventCreate(&start));
   LIBRARY_CHECK(cudaEventCreate(&stop));
-  double kernelTime = 0.;
-  for (int run = 0; run < kernel_runs; ++run) {
+  double kernel_time = 0.;
+  for (int32_t run = 0; run < kernel_runs; ++run) {
     LIBRARY_CHECK(cudaMemcpyAsync(dA, matA.data(), bytes, cudaMemcpyHostToDevice, stream));
     LIBRARY_CHECK(cudaEventRecord(start, stream));
     factorize();
@@ -148,21 +141,21 @@ int run(int argc, char* argv[]) {
     LIBRARY_CHECK(cudaStreamSynchronize(stream));
     float milliseconds = 0.f;
     LIBRARY_CHECK(cudaEventElapsedTime(&milliseconds, start, stop));
-    kernelTime += milliseconds;
+    kernel_time += milliseconds;
   }
-  kernelTime /= double(kernel_runs);
+  kernel_time /= double(kernel_runs);
   // Leading-order RSVD estimate plus the left-vector rotation and final A^T*U.
   // Inner Jacobi work depends on convergence and is not counted exactly.
   const double perMatrixFlops = randomized_svd_flops(double(M), double(N), double(K), 0., 1.) +
     2.*M*K*K + 2.*M*N*K;
   const double flops = double(batchN) * perMatrixFlops;
-  const auto bounds = std::minmax_element(ranks.begin(), ranks.end());
-  const double meanRank = double(std::accumulate(ranks.begin(), ranks.end(), int64_t(0))) / double(batchN);
-  std::printf("KBLAS-DGERSVD-BATCH [M=%ld,N=%ld,K=%ld,batchN=%ld] [eps=%.3le] [seed=%ld] "
+  const auto rank_bounds = std::minmax_element(ranks.begin(), ranks.end());
+  const double mean_rank = double(std::accumulate(ranks.begin(), ranks.end(), int64_t(0))) / double(batchN);
+  std::printf("KBLAS-DGERSVD-BATCH [M=%ld,N=%ld,K=%ld,batchN=%ld] [kernel=%s] [eps=%.3le] [seed=%ld] "
     "[err_UVT=%.12le] [err_energy=%.12le] [rank_min=%d,rank_mean=%.3f,rank_max=%d] "
-    "[kernel=%lf ms] [flops=%.6le] [%lf GFlops]\n",
-    M, N, K, batchN, eps, seed, error, energyError, *bounds.first, meanRank, *bounds.second,
-    kernelTime, flops, (1.e-6 * flops) / kernelTime);
+    "[kernel_time=%lf ms] [flops=%.6le] [%lf GFlops]\n",
+    M, N, K, batchN, kernel.name(), eps, seed, err, err_energy, *rank_bounds.first, mean_rank, *rank_bounds.second,
+    kernel_time, flops, (1.e-6 * flops) / kernel_time);
 
   LIBRARY_CHECK(cudaEventDestroy(start));
   LIBRARY_CHECK(cudaEventDestroy(stop));

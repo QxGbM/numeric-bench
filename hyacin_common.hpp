@@ -52,19 +52,23 @@ inline void set_hyacin_environment(const char* name, const char* value) {
     throw std::runtime_error(std::string("Could not set ") + name);
 }
 
-inline bool parse_hyacin_environment_argument(const char* argument) {
+inline bool parse_hyacin_environment_argument(std::string_view key, std::string_view value) {
+  if (key == "algo") {
+    if (value.size() != 1 || std::string_view("ALCalc").find(value.front()) == std::string_view::npos)
+      return false;
+    set_hyacin_environment("HYACIN_GRAM_ALGORITHM", std::string(value).c_str());
+    return true;
+  }
   constexpr std::pair<std::string_view, const char*> options[] = {
-    {"algo=", "HYACIN_GRAM_ALGORITHM"},
-    {"batch=", "HYACIN_GRAM_SEGMENT_K"},
-    {"u_corr=", "HYACIN_QUANTIZE_BITS_CORR"},
-    {"jacobi=", "HYACIN_JACOBI_SVD_SWEEPS"},
+    {"batch", "HYACIN_GRAM_SEGMENT_K"},
+    {"u_corr", "HYACIN_QUANTIZE_BITS_CORR"},
+    {"jacobi", "HYACIN_JACOBI_SVD_SWEEPS"},
   };
-  const std::string_view arg(argument);
-  for (const auto& [prefix, name] : options) {
-    if (arg.substr(0, prefix.size()) != prefix) continue;
-    const char* value = argument + prefix.size();
-    if (*value == '\0') throw std::invalid_argument(std::string("Missing value for ") + argument);
-    set_hyacin_environment(name, value);
+  for (const auto& [option, name] : options) {
+    if (key != option) continue;
+    int parsed = 0;
+    if (!benchmarkOption(option, parsed)(key, value)) return false;
+    set_hyacin_environment(name, std::to_string(parsed).c_str());
     return true;
   }
   return false;

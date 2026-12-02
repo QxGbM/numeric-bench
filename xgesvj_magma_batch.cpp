@@ -25,7 +25,7 @@ void check_block_resources(magma_int_t m, magma_int_t n) {
   LIBRARY_CHECK(cudaDeviceGetAttribute(&sharedBytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0));
   // MAGMA's blocked driver diagonalizes a 2*nb Gram block in shared memory.
   // Matrix and eigenvectors alone need this much, before padding/workspace.
-  // MAGMA 2.10 can otherwise print a resource error yet return success/zero info.
+  // MAGMA 2.10 can otherwise print a resource err yet return success/zero info.
   const size_t order = 2 * static_cast<size_t>(nb);
   const size_t minimumBytes = 2 * order * order * sizeof(T);
   if (minimumBytes > static_cast<size_t>(sharedBytes))
@@ -72,17 +72,7 @@ int validation_rank(const double* S, int count, double eps) {
 }
 
 template <class T>
-int run(int argc, char* argv[]) {
-  int64_t M = 32, N = 32, batchN = 1024;
-  double eps = 1.e-12;
-  for (int i = 1; i < argc; ++i) {
-    if (std::strncmp(argv[i], "M=", 2) == 0) std::sscanf(argv[i], "M=%ld", &M);
-    else if (std::strncmp(argv[i], "N=", 2) == 0) std::sscanf(argv[i], "N=%ld", &N);
-    else if (std::strncmp(argv[i], "batchN=", 7) == 0) std::sscanf(argv[i], "batchN=%ld", &batchN);
-    else if (std::strncmp(argv[i], "eps=", 4) == 0) std::sscanf(argv[i], "eps=%le", &eps);
-    else if (std::strncmp(argv[i], "data=", 5) == 0) {}
-    else std::cerr << "Ignored parameter: " << argv[i] << '\n';
-  }
+int run(int64_t M, int64_t N, int64_t batchN, double eps, const matrix_kernel::Kernel& kernel) {
   const int64_t magmaLimit = std::numeric_limits<magma_int_t>::max();
   if (M <= 0 || M > magmaLimit || N <= 0 || N > magmaLimit || batchN <= 0 ||
       batchN > magmaLimit || eps < 0. || !std::isfinite(eps))
@@ -112,7 +102,7 @@ int run(int argc, char* argv[]) {
 
   // Generate one global matrix; consecutive groups of N columns form the batch.
   std::vector<T> matA(elements);
-  matrix_generator<T>(1., M, N * batchN).generate_block(512, 512, matA.data(), M);
+  matrix_generator<T>(M, N * batchN).generate_block(512, 512, matA.data(), M, kernel);
   T *dA = nullptr, *dU = nullptr, *dV = nullptr;
   double* dS = nullptr;
   magma_int_t* info = nullptr;
@@ -152,7 +142,7 @@ int run(int argc, char* argv[]) {
   LIBRARY_CHECK(cudaMalloc((void**)(&dUS), M * k * sizeof(T)));
   LIBRARY_CHECK(cudaMemcpyAsync(dSigma, diagonal.data(), diagonal.size() * sizeof(T), cudaMemcpyHostToDevice, stream));
   LIBRARY_CHECK(cudaMemcpyAsync(dA, matA.data(), bytes, cudaMemcpyHostToDevice, stream));
-  double norm = 0., error = 0.;
+  double norm = 0., err = 0.;
   LIBRARY_CHECK(vendor_norm(blas, elements, dA, 1, &norm));
   const T one(1.), minus_one(-1.);
   for (int64_t b = 0; b < batchN; ++b) {
@@ -163,13 +153,13 @@ int run(int argc, char* argv[]) {
     LIBRARY_CHECK(vendor_gemm(blas, CUBLAS_OP_N, CUBLAS_OP_C, M, N, rank,
       &minus_one, dUS, M, dV + b * N * k, N, &one, dA + b * M * N, M));
   }
-  LIBRARY_CHECK(vendor_norm(blas, elements, dA, 1, &error));
-  error = norm == 0. ? 0. : error / norm;
+  LIBRARY_CHECK(vendor_norm(blas, elements, dA, 1, &err));
+  err = norm == 0. ? 0. : err / norm;
   LIBRARY_CHECK(cudaFree(dSigma));
   LIBRARY_CHECK(cudaFree(dUS));
 
-  double kernelTime = 0.;
-  for (int run = 0; run < kernel_runs; ++run) {
+  double kernel_time = 0.;
+  for (int32_t run = 0; run < kernel_runs; ++run) {
     LIBRARY_CHECK(cudaMemcpyAsync(dA, matA.data(), bytes, cudaMemcpyHostToDevice, stream));
     LIBRARY_CHECK(cudaEventRecord(start, stream));
     check_magma(gesvj(queue, M, N, dA, dS, dU, dV, info, batchN), "magma_gesvj_batched_strided");
@@ -177,18 +167,18 @@ int run(int argc, char* argv[]) {
     check_info();
     float milliseconds = 0.f;
     LIBRARY_CHECK(cudaEventElapsedTime(&milliseconds, start, stop));
-    kernelTime += milliseconds;
+    kernel_time += milliseconds;
   }
-  kernelTime /= double(kernel_runs);
+  kernel_time /= double(kernel_runs);
   // GESVD-equivalent work for comparison with the other SVD benchmarks.
   // Actual Jacobi work depends on sweeps, which the strided driver does not expose.
   const double flops = double(batchN) * gesvd_flops(double(std::max(M, N)), double(k), vendor_flop_factor<T>);
-  const auto rankBounds = std::minmax_element(ranks.begin(), ranks.end());
-  const double meanRank = double(std::accumulate(ranks.begin(), ranks.end(), int64_t(0))) / double(batchN);
-  std::printf("MAGMA-%cGESVJ-BATCH [M=%ld,N=%ld,batchN=%ld] [eps=%.3le] [err_USVH=%.12le] "
-    "[rank_min=%d,rank_mean=%.3f,rank_max=%d] [kernel=%lf ms] [flops=%.6le] [%lf GFlops]\n",
-    vendor_precision<T>, M, N, batchN, eps, error, *rankBounds.first, meanRank, *rankBounds.second,
-    kernelTime, flops, (1.e-6 * flops) / kernelTime);
+  const auto rank_bounds = std::minmax_element(ranks.begin(), ranks.end());
+  const double mean_rank = double(std::accumulate(ranks.begin(), ranks.end(), int64_t(0))) / double(batchN);
+  std::printf("MAGMA-%cGESVJ-BATCH [M=%ld,N=%ld,batchN=%ld] [kernel=%s] [eps=%.3le] [err_USVH=%.12le] "
+    "[rank_min=%d,rank_mean=%.3f,rank_max=%d] [kernel_time=%lf ms] [flops=%.6le] [%lf GFlops]\n",
+    vendor_precision<T>, M, N, batchN, kernel.name(), eps, err, *rank_bounds.first, mean_rank, *rank_bounds.second,
+    kernel_time, flops, (1.e-6 * flops) / kernel_time);
 
   LIBRARY_CHECK(cudaEventDestroy(start));
   LIBRARY_CHECK(cudaEventDestroy(stop));
@@ -207,11 +197,15 @@ int run(int argc, char* argv[]) {
 
 int main(int argc, char* argv[]) try {
   char precision = 'D';
-  for (int i = 1; i < argc; ++i)
-    if (std::strncmp(argv[i], "data=", 5) == 0) precision = argv[i][5];
+  int64_t M = 32, N = 32, batchN = 1024;
+  double eps = 1.e-12;
+  matrix_kernel::Kernel kernel;
+  parseBenchmarkArguments(argc, argv, benchmarkPrecision(precision, "DZ"), benchmarkKernel(kernel),
+    benchmarkDimension("M", M), benchmarkDimension("N", N),
+    benchmarkDimension("batchN", batchN), benchmarkOption("eps", eps, 0.));
   switch (precision) {
-    case 'D': return run<double>(argc, argv);
-    case 'Z': return run<std::complex<double>>(argc, argv);
+    case 'D': return run<double>(M, N, batchN, eps, kernel);
+    case 'Z': return run<std::complex<double>>(M, N, batchN, eps, kernel);
     default: throw std::invalid_argument("Supported precisions: data=D or data=Z");
   }
 } catch (const std::exception& error) {

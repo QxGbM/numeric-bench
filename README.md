@@ -7,6 +7,28 @@ Qianxiang Ma, RIKEN R-CCS. ma@rio.scrc.iir.isct.ac.jp / qianxiang.ma@riken.jp
 
 Codex, OpenAI — The BEST AI coding assistant.
 
+# Matrix generation
+
+Benchmarks that generate a matrix accept `kernel=Helmholtz` (default) or
+`kernel=Gauss`. The first letter selects the kernel, so `kernel=H`,
+`kernel=G`, and `kernel=Gaussian` are also valid. Helmholtz uses
+`wave_number=4` by default. At distance `d > 0` its complex entry is
+`-exp(-i * wave_number * d) / d`. Real runs use its real part.
+Gaussian uses `exp(-d^2 / (2*l^2))` with `length_scale=0.5` by default.
+Its complex entries have zero imaginary part. Both kernels return 1
+for coincident points.
+
+Dense benchmark output shows `[kernel=Gauss]` or `[kernel=Helmholtz]`
+immediately after the dimensions and `[kernel_time=... ms]` for the solver time.
+Pass dense benchmark options as `key=value`. Unknown options and malformed
+values print `Ignored parameter` and leave the current settings in effect.
+
+The dense vendor and Hyacin benchmarks use separate row and column points.
+BLR and HSS use a single set of points and their own tree geometry. The
+generator accepts a distance evaluator after the leading dimension, for
+example `matrix_generator<double>(M, N).generate_block(mb, nb, A, lda, evaluator)`.
+Omit the evaluator to use the default Helmholtz kernel.
+
 # Vendor benchmarks
 
 The vendor executables support `data=D` for real FP64 (the default) and `data=Z`
@@ -29,8 +51,17 @@ other vendor benchmarks. The SYRK/HERK + EVD benchmark uses NCCL; set
 Vendor timings report the mean over `kernel_runs` in `benchmark_common.hpp` after a warmup.
 Inputs and MAGMA pivot flags are restored before each timed factorization; input
 copies are excluded from kernel time. The EVD path rebuilds the Gram matrix on
-every run. Its kernel, communication, and total times are averaged separately.
-MAGMA's host time includes setup, validation, and all repetitions.
+every run. Its `kernel_time` covers Gram formation, the Gram all-reduce, and the
+replicated eigensolve. The projection GEMM runs separately for residual
+validation. `comm` and `replicate` report the all-reduce and eigensolve
+portions, respectively. Times are averaged over ranks and runs.
+
+EVD `[flops=...]` estimates the work per run for the global problem. It covers
+triangular SYRK/HERK and one full SYEVD/HEEVD.
+The eigensolve model includes dense tridiagonal reduction and eigenvector
+backtransformation, plus real divide-and-conquer merge work without deflation.
+The reported GFlops divides the estimate by the measured `kernel_time`,
+which includes communication.
 
 GESVDR keeps `jobu=N`, `jobvt=S` for timing and reports its V-side projection
 error as `err_AVVH`. An additional untimed `jobu=S`, `jobvt=S` decomposition forms
@@ -73,8 +104,8 @@ because MAGMA 2.10's fused path fails an internal thread-count assertion.
 `kblasDsvd_full_batch_strided(..., SVD_random, ...)`. Defaults are
 `M=256 N=256 K=64 batchN=16 eps=1e-12 data=D seed=0`. It uses the shared
 generator for one `M`-by-`N*batchN` matrix and requests rank `K` for every block.
-The installed KBLAS SVD interface supports real FP32/FP64 only; this benchmark
-uses FP64 and explicitly rejects `data=Z`. Dimensions, batch count, strides, and
+The installed KBLAS SVD interface supports real FP32/FP64 only. This benchmark
+uses real FP64 (`data=D`). Dimensions, batch count, strides, and
 per-block workspace must fit KBLAS's integer interface, with
 `1 <= K <= min(M,N)` and `K<N` so the timed call
 uses the randomized algorithm. KBLAS's `K=N` fallback switches to ordinary Jacobi

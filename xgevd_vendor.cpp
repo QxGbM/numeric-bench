@@ -3,18 +3,7 @@
 #include <iostream>
 
 template <class T>
-void run(int32_t argc, char* argv[]) {
-  int64_t gM = 2048, N = 2048, K = 1500, mb = 512;
-
-  for (int32_t i = 1; i < argc; ++i) {
-    if (std::strncmp(argv[i], "M=", 2) == 0) { std::sscanf(argv[i], "M=%ld", &gM); }
-    else if (std::strncmp(argv[i], "N=", 2) == 0) { std::sscanf(argv[i], "N=%ld", &N); }
-    else if (std::strncmp(argv[i], "K=", 2) == 0) { std::sscanf(argv[i], "K=%ld", &K); }
-    else if (std::strncmp(argv[i], "ranks=", 6) == 0) { throw std::invalid_argument("Set the rank count with your MPI launcher, for example mpiexec -n 2"); }
-    else if (std::strncmp(argv[i], "mb=", 3) == 0) { std::sscanf(argv[i], "mb=%ld", &mb); }
-    else if (std::strncmp(argv[i], "data=", 5) == 0) {}
-    else { std::cerr << "Ignored parameter: " << argv[i] << std::endl; }
-  }
+void run(int64_t gM, int64_t N, int64_t K, int64_t mb, const matrix_kernel::Kernel& kernel) {
   if (gM <= 0 || N <= 0 || K <= 0 || mb <= 0) throw std::invalid_argument("Require positive M,N,K,mb");
   N = std::min(gM, N); K = std::min(N, K);
 
@@ -26,37 +15,37 @@ void run(int32_t argc, char* argv[]) {
   lM += std::max(int64_t(0), std::min(mb, gM - lM * tile_m - mb * grid_row));
 
   std::vector<T> matA(lM * N);
-  matrix_generator<T>(1., gM, N).generate_block(mb, 512, &matA[0], lM, grid_row, 0, tile_m, 1);
+  matrix_generator<T>(gM, N).generate_block(mb, 512, &matA[0], lM, kernel, grid_row, 0, tile_m, 1);
 
-  T* d_A = nullptr, *d_V = nullptr, *d_B = nullptr; double* d_S = nullptr;
+  T* dA = nullptr, *dV = nullptr, *dB = nullptr; double* dS = nullptr;
   void* evd_work_device = nullptr, *evd_work_host = nullptr;
-  LIBRARY_CHECK(cudaMalloc((void**)(&d_A), lM * N * sizeof(T)));
-  LIBRARY_CHECK(cudaMalloc((void**)(&d_V), N * N * sizeof(T)));
-  LIBRARY_CHECK(cudaMalloc((void**)(&d_B), lM * K * sizeof(T)));
-  LIBRARY_CHECK(cudaMalloc((void**)(&d_S), N * sizeof(double)));
+  LIBRARY_CHECK(cudaMalloc((void**)(&dA), lM * N * sizeof(T)));
+  LIBRARY_CHECK(cudaMalloc((void**)(&dV), N * N * sizeof(T)));
+  LIBRARY_CHECK(cudaMalloc((void**)(&dB), lM * K * sizeof(T)));
+  LIBRARY_CHECK(cudaMalloc((void**)(&dS), N * sizeof(double)));
 
   cudaStream_t stream;
-  cublasHandle_t cublasH;
-  cusolverDnHandle_t cusolverH;
+  cublasHandle_t blas;
+  cusolverDnHandle_t solver;
   cusolverDnParams_t params;
   ncclComm_t comm;
 
   LIBRARY_CHECK(cudaStreamCreate(&stream));
-  LIBRARY_CHECK(cublasCreate(&cublasH));
-  LIBRARY_CHECK(cublasSetStream(cublasH, stream));
-  LIBRARY_CHECK(cusolverDnCreate(&cusolverH));
-  LIBRARY_CHECK(cusolverDnSetStream(cusolverH, stream));
+  LIBRARY_CHECK(cublasCreate(&blas));
+  LIBRARY_CHECK(cublasSetStream(blas, stream));
+  LIBRARY_CHECK(cusolverDnCreate(&solver));
+  LIBRARY_CHECK(cusolverDnSetStream(solver, stream));
   LIBRARY_CHECK(cusolverDnCreateParams(&params));
   LIBRARY_CHECK(ncclCommInitRank(&comm, tile_m, id, grid_row));
 
   size_t workspaceInBytesOnDevice = 0, workspaceInBytesOnHost = 0;
-  LIBRARY_CHECK(cusolverDnXsyevd_bufferSize(cusolverH, params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER,
-    N, vendor_type<T>, d_V, N, CUDA_R_64F, d_S, vendor_type<T>, &workspaceInBytesOnDevice, &workspaceInBytesOnHost));
+  LIBRARY_CHECK(cusolverDnXsyevd_bufferSize(solver, params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER,
+    N, vendor_type<T>, dV, N, CUDA_R_64F, dS, vendor_type<T>, &workspaceInBytesOnDevice, &workspaceInBytesOnHost));
 
   LIBRARY_CHECK(cudaMalloc((void**)(&evd_work_device), workspaceInBytesOnDevice));
   evd_work_host = std::malloc(workspaceInBytesOnHost);
   if (workspaceInBytesOnHost && !evd_work_host) throw std::bad_alloc();
-  LIBRARY_CHECK(cudaMemcpy(d_A, matA.data(), lM * N * sizeof(T), cudaMemcpyHostToDevice));
+  LIBRARY_CHECK(cudaMemcpy(dA, matA.data(), lM * N * sizeof(T), cudaMemcpyHostToDevice));
 
   cudaEvent_t start, stop, cstart, cstop;
   LIBRARY_CHECK(cudaEventCreate(&start));
@@ -65,80 +54,95 @@ void run(int32_t argc, char* argv[]) {
   LIBRARY_CHECK(cudaEventCreate(&cstop));
 
   int* info = nullptr; LIBRARY_CHECK(cudaMalloc((void**)&info, sizeof(int)));
-  int32_t* d_barrier = nullptr; LIBRARY_CHECK(cudaMalloc((void**)(&d_barrier), 4 * sizeof(double)));
-  LIBRARY_CHECK(cudaMemset(d_barrier, 0, 4 * sizeof(double)));
+  std::array<double, 5> stats{};
+  double* d_stats = nullptr;
+  LIBRARY_CHECK(cudaMalloc(&d_stats, sizeof(stats)));
+  LIBRARY_CHECK(cudaMemsetAsync(d_stats, 0, sizeof(double), stream));
   T one(1.), zero(0.);
   int64_t col_start = N - K;
-  LIBRARY_CHECK(cudaMemsetAsync(d_V, 0, N * N * sizeof(T), stream));
-  LIBRARY_CHECK(vendor_gram(cublasH, N, lM, d_A, lM, d_V));
-  LIBRARY_CHECK(ncclAllReduce(d_V, d_V, int64_t(sizeof(T) / sizeof(double)) * N * N, ncclDouble, ncclSum, comm, stream));
-  LIBRARY_CHECK(cusolverDnXsyevd(cusolverH, params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER,
-    N, vendor_type<T>, d_V, N, CUDA_R_64F, d_S, vendor_type<T>, evd_work_device, workspaceInBytesOnDevice, evd_work_host, workspaceInBytesOnHost, info));
+  LIBRARY_CHECK(cudaMemsetAsync(dV, 0, N * N * sizeof(T), stream));
+  LIBRARY_CHECK(vendor_gram(blas, N, lM, dA, lM, dV));
+  LIBRARY_CHECK(ncclAllReduce(dV, dV, int64_t(sizeof(T) / sizeof(double)) * N * N, ncclDouble, ncclSum, comm, stream));
+  LIBRARY_CHECK(cusolverDnXsyevd(solver, params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER,
+    N, vendor_type<T>, dV, N, CUDA_R_64F, dS, vendor_type<T>, evd_work_device, workspaceInBytesOnDevice, evd_work_host, workspaceInBytesOnHost, info));
   check_solver_info(info, stream, "SYEVD/HEEVD");
-  LIBRARY_CHECK(vendor_gemm(cublasH, CUBLAS_OP_N, CUBLAS_OP_N, lM, K, N, &one, d_A, lM, &d_V[col_start * N], N, &zero, d_B, lM));
+  LIBRARY_CHECK(vendor_gemm(blas, CUBLAS_OP_N, CUBLAS_OP_N, lM, K, N, &one, dA, lM, &dV[col_start * N], N, &zero, dB, lM));
   LIBRARY_CHECK(cudaStreamSynchronize(stream));
 
   std::vector<T> matU(lM * K), matV(K * N);
-  LIBRARY_CHECK(cudaMemcpy(matU.data(), d_B, lM * K * sizeof(T), cudaMemcpyDeviceToHost));
-  LIBRARY_CHECK(cudaMemcpy(matV.data(), &d_V[col_start * N], K * N * sizeof(T), cudaMemcpyDeviceToHost));
+  LIBRARY_CHECK(cudaMemcpy(matU.data(), dB, lM * K * sizeof(T), cudaMemcpyDeviceToHost));
+  LIBRARY_CHECK(cudaMemcpy(matV.data(), &dV[col_start * N], K * N * sizeof(T), cudaMemcpyDeviceToHost));
 
-  LIBRARY_CHECK(cudaMemcpy(d_A, matA.data(), lM * N * sizeof(T), cudaMemcpyHostToDevice));
-  LIBRARY_CHECK(ncclAllReduce(d_barrier, d_barrier, 1, ncclInt32, ncclMin, comm, stream));
+  LIBRARY_CHECK(cudaMemcpy(dA, matA.data(), lM * N * sizeof(T), cudaMemcpyHostToDevice));
+  LIBRARY_CHECK(ncclAllReduce(d_stats, d_stats, 1, ncclDouble, ncclMin, comm, stream));
   LIBRARY_CHECK(cudaStreamSynchronize(stream));
-  kernel_time = comm_time = 0.;
-  double duration = 0.;
+  double kernel_time = 0., rep_time = 0., comm_time = 0.;
   for (int32_t run = 0; run < kernel_runs; ++run) {
     LIBRARY_CHECK(cudaEventRecord(start, stream));
 
-    LIBRARY_CHECK(vendor_gram(cublasH, N, lM, d_A, lM, d_V));
+    LIBRARY_CHECK(vendor_gram(blas, N, lM, dA, lM, dV));
     LIBRARY_CHECK(cudaEventRecord(cstart, stream));
-    LIBRARY_CHECK(ncclAllReduce(d_V, d_V, int64_t(sizeof(T) / sizeof(double)) * N * N, ncclDouble, ncclSum, comm, stream));
+    LIBRARY_CHECK(ncclAllReduce(dV, dV, int64_t(sizeof(T) / sizeof(double)) * N * N, ncclDouble, ncclSum, comm, stream));
     LIBRARY_CHECK(cudaEventRecord(cstop, stream));
-    LIBRARY_CHECK(cusolverDnXsyevd(cusolverH, params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER,
-    N, vendor_type<T>, d_V, N, CUDA_R_64F, d_S, vendor_type<T>, evd_work_device, workspaceInBytesOnDevice, evd_work_host, workspaceInBytesOnHost, info));
-    LIBRARY_CHECK(vendor_gemm(cublasH, CUBLAS_OP_N, CUBLAS_OP_N, lM, K, N, &one, d_A, lM, &d_V[col_start * N], N, &zero, d_B, lM));
-
-    LIBRARY_CHECK(ncclAllReduce(d_barrier, d_barrier, 1, ncclInt32, ncclMin, comm, stream));
+    LIBRARY_CHECK(cusolverDnXsyevd(solver, params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER,
+      N, vendor_type<T>, dV, N, CUDA_R_64F, dS, vendor_type<T>, evd_work_device, workspaceInBytesOnDevice, evd_work_host, workspaceInBytesOnHost, info));
     LIBRARY_CHECK(cudaEventRecord(stop, stream));
+
+    LIBRARY_CHECK(ncclAllReduce(d_stats, d_stats, 1, ncclDouble, ncclMin, comm, stream));
     LIBRARY_CHECK(cudaStreamSynchronize(stream));
-    float milliseconds = 0.0f; LIBRARY_CHECK(cudaEventElapsedTime(&milliseconds, start, stop));
-    float seg1 = 0.0f, seg2 = 0.0f, seg3 = 0.0f; LIBRARY_CHECK(cudaEventElapsedTime(&seg1, start, cstart)); LIBRARY_CHECK(cudaEventElapsedTime(&seg2, cstart, cstop)); LIBRARY_CHECK(cudaEventElapsedTime(&seg3, cstop, stop));
-    kernel_time += double(seg1) + double(seg3); comm_time += double(seg2);
-    duration += double(milliseconds);
+    float total_ms = 0.f, comm_ms = 0.f, evd_ms = 0.f;
+    LIBRARY_CHECK(cudaEventElapsedTime(&total_ms, start, stop));
+    LIBRARY_CHECK(cudaEventElapsedTime(&comm_ms, cstart, cstop));
+    LIBRARY_CHECK(cudaEventElapsedTime(&evd_ms, cstop, stop));
+    kernel_time += total_ms;
+    comm_time += comm_ms;
+    rep_time += evd_ms;
     check_solver_info(info, stream, "SYEVD/HEEVD");
   }
-  kernel_time /= double(kernel_runs); comm_time /= double(kernel_runs);
-  duration /= double(kernel_runs);
 
-  double ret[4]{ kernel_time, comm_time, vendor_check_answer_svd(lM, N, K, &matU[0], lM, &matV[0], N, &matA[0], lM), vendor_fnorm(lM, N, &matA[0], lM) };
-  LIBRARY_CHECK(cudaMemcpy(d_barrier, ret, 4 * sizeof(double), cudaMemcpyHostToDevice));
-  LIBRARY_CHECK(ncclAllReduce(d_barrier, d_barrier, 4, ncclDouble, ncclSum, comm, stream));
+  stats = {kernel_time, rep_time, comm_time,
+    vendor_check_answer_svd(lM, N, K, matU.data(), lM, matV.data(), N, matA.data(), lM),
+    vendor_fnorm(lM, N, matA.data(), lM)};
+  LIBRARY_CHECK(cudaMemcpy(d_stats, stats.data(), sizeof(stats), cudaMemcpyHostToDevice));
+  LIBRARY_CHECK(ncclAllReduce(d_stats, d_stats, stats.size(), ncclDouble, ncclSum, comm, stream));
   LIBRARY_CHECK(cudaStreamSynchronize(stream));
-  LIBRARY_CHECK(cudaMemcpy(ret, d_barrier, 4 * sizeof(double), cudaMemcpyDeviceToHost));
-  kernel_time = ret[0]; comm_time = ret[1];
-  double err = ret[3] == 0. ? std::numeric_limits<double>::quiet_NaN() : std::sqrt(ret[2] / ret[3]);
+  LIBRARY_CHECK(cudaMemcpy(stats.data(), d_stats, sizeof(stats), cudaMemcpyDeviceToHost));
+  const double samples = double(tile_m) * kernel_runs;
+  kernel_time = stats[0] / samples;
+  rep_time = stats[1] / samples;
+  comm_time = stats[2] / samples;
+  const double err = stats[4] == 0. ? std::numeric_limits<double>::quiet_NaN() : std::sqrt(stats[3] / stats[4]);
 
   LIBRARY_CHECK(cudaFree(info));
-  LIBRARY_CHECK(cudaFree(d_barrier));
+  LIBRARY_CHECK(cudaFree(d_stats));
   LIBRARY_CHECK(cudaEventDestroy(start));
   LIBRARY_CHECK(cudaEventDestroy(stop));
   LIBRARY_CHECK(cudaEventDestroy(cstart));
   LIBRARY_CHECK(cudaEventDestroy(cstop));
   LIBRARY_CHECK(cudaStreamDestroy(stream));
-  LIBRARY_CHECK(cublasDestroy(cublasH));
-  LIBRARY_CHECK(cusolverDnDestroy(cusolverH));
+  LIBRARY_CHECK(cublasDestroy(blas));
+  LIBRARY_CHECK(cusolverDnDestroy(solver));
   LIBRARY_CHECK(cusolverDnDestroyParams(params));
   LIBRARY_CHECK(ncclCommDestroy(comm));
 
-  LIBRARY_CHECK(cudaFree(d_A));
-  LIBRARY_CHECK(cudaFree(d_V));
-  LIBRARY_CHECK(cudaFree(d_B));
-  LIBRARY_CHECK(cudaFree(d_S));
+  LIBRARY_CHECK(cudaFree(dA));
+  LIBRARY_CHECK(cudaFree(dV));
+  LIBRARY_CHECK(cudaFree(dB));
+  LIBRARY_CHECK(cudaFree(dS));
   LIBRARY_CHECK(cudaFree(evd_work_device));
   std::free(evd_work_host);
 
-  printf("%c-SVD#%d [M=%ld,N=%ld,K=%ld] [err=%.12le] [tts=%lf ms] [kernel=%lf ms] [comm=%lf ms]\n",
-    vendor_precision<T>, grid_row, gM, N, K, err, duration, kernel_time / double(tile_m), comm_time / double(tile_m));
+  const double m = double(gM), n = double(N);
+  const double scalar_factor = vendor_flop_factor<T>;
+  const double gram_flops = scalar_factor * m * n * (n + 1.);
+  // One full eigensolve for the global problem. Model dense reduction and
+  // backtransformation, plus real tridiagonal merges without deflation.
+  const double evd_flops = ((10. / 3.) * scalar_factor + 4. / 3.) * n * n * n;
+  const double flops = gram_flops + evd_flops;
+  const double gflops = 1.e-6 * flops / kernel_time;
+  printf("%c-GRAM-EVD#%d [M=%ld,N=%ld,K=%ld] [kernel=%s] [err=%.12le] "
+    "[kernel_time=%lf ms] [replicate=%lf ms] [comm=%lf ms] [flops=%.6le] [%lf GFlops]\n",
+    vendor_precision<T>, grid_row, gM, N, K, kernel.name(), err, kernel_time, rep_time, comm_time, flops, gflops);
 
   LIBRARY_CHECK(cudaGetLastError());
 }
@@ -146,11 +150,14 @@ void run(int32_t argc, char* argv[]) {
 int32_t main(int32_t argc, char* argv[]) try {
   MPI_Init(&argc, &argv);
   char precision = 'D';
-  for (int32_t i = 1; i < argc; ++i)
-    if (std::strncmp(argv[i], "data=", 5) == 0) precision = argv[i][5];
+  int64_t gM = 2048, N = 2048, K = 1500, mb = 512;
+  matrix_kernel::Kernel kernel;
+  parseBenchmarkArguments(argc, argv, benchmarkPrecision(precision, "DZ"), benchmarkKernel(kernel),
+    benchmarkDimension("M", gM), benchmarkDimension("N", N),
+    benchmarkDimension("K", K), benchmarkDimension("mb", mb));
   switch (precision) {
-    case 'D': run<double>(argc, argv); break;
-    case 'Z': run<std::complex<double>>(argc, argv); break;
+    case 'D': run<double>(gM, N, K, mb, kernel); break;
+    case 'Z': run<std::complex<double>>(gM, N, K, mb, kernel); break;
     default: throw std::invalid_argument("Supported precisions: data=D or data=Z");
   }
   MPI_Finalize();

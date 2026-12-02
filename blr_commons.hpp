@@ -1,5 +1,7 @@
 #pragma once
 
+#include <matrix_kernel.hpp>
+
 #include <cublas_v2.h>
 #include <cuda_runtime_api.h>
 #include <cusolverDn.h>
@@ -38,12 +40,14 @@ static inline void field(std::string_view label, const Values&... values) {
   (std::cout << ... << values) << '\n';
 }
 
-static inline void problem(std::string_view benchmark, int ranks, long long order, long long leafSize, char data) {
+static inline void problem(std::string_view benchmark, int ranks, long long order, long long leafSize, char data,
+                           const char* kernel) {
   field("Benchmark", benchmark);
   field("MPI ranks", ranks);
   field("Matrix order", order);
   field("Leaf size", leafSize);
   field("Data", data);
+  field("Kernel", kernel);
 }
 
 template <class ReportOptions>
@@ -573,52 +577,30 @@ struct Cell {
   std::array<double, 3> R{};
 };
 
-class Helmholtz3D {
-public:
-  double k;
-  double singularity;
-  Helmholtz3D(double wave_number, double s) : k(wave_number), singularity(1. / s) {}
-  std::complex<double> operator()(double d) const {
-    if (d == 0.)
-      return std::complex<double>(singularity, 0.);
-    else
-      return std::complex<double>(-std::cos(k * d), std::sin(k * d)) / d;
-  }
-};
-
 using Point = std::array<double, 3>;
 
 static inline void mesh_sphere(Point* bodies, long long nbodies) {
-  const double phi = 2.39996322972865332223; // golden angle in radians
+  const double phi = 2.39996322972865332223, m_pi2 = 6.28318530717958647693; // golden angle in radians, 2 * M_PI
   const double step = 2. / std::max(1LL, nbodies - 1);
-  for (int64_t i = 0; i < nbodies; ++i) {
-    double di = double(i);
-    double x = 1. - (di * step);  // x goes from -r to r.
+  for (long long i = 0; i < nbodies; ++i) {
+    double di = std::fmod(phi * double(i), m_pi2);
+    double x = 1. - (step * double(i));  // x goes from -r to r.
     double radius = std::sqrt(1. - std::min(1., x * x)); // radius at x
-    bodies[i] = {x, radius * std::cos(di * phi), radius * std::sin(di * phi)};
+    bodies[i] = {x, radius * std::cos(di), radius * std::sin(di)};
   }
 }
 
 template <class T, class Evaluate>
-static inline void fillHelmholtzBlock(long long m, long long n, const Point* bi, const Point* bj,
-                                     T* Aij, Evaluate evaluate) {
+static inline void gen_matrix(const Evaluate& evaluate, long long m, long long n,
+                              const Point* bi, const Point* bj, T* Aij) {
   for (long long j = 0; j < n; ++j)
     for (long long i = 0; i < m; ++i) {
       const double distance = std::hypot(bi[i][0] - bj[j][0], bi[i][1] - bj[j][1], bi[i][2] - bj[j][2]);
-      Aij[i + j*m] = evaluate(distance);
+      if constexpr (std::is_same_v<T, double>)
+        Aij[i + j * m] = matrix_kernel::evaluateReal(evaluate, distance);
+      else
+        Aij[i + j * m] = evaluate(distance);
     }
-}
-
-static inline void gen_matrix(const Helmholtz3D& eval, long long m, long long n,
-                              const Point* bi, const Point* bj, std::complex<double>* Aij) {
-  fillHelmholtzBlock(m, n, bi, bj, Aij, eval);
-}
-
-static inline void gen_matrix(const Helmholtz3D& eval, long long m, long long n,
-                              const Point* bi, const Point* bj, double* Aij) {
-  fillHelmholtzBlock(m, n, bi, bj, Aij, [&](double distance) {
-    return distance == 0. ? eval.singularity : -std::cos(eval.k * distance) / distance;
-  });
 }
 
 static inline void cellBounds(const Point* begin, const Point* end, Point& radii) {
@@ -670,6 +652,7 @@ struct BlrOptions {
   long long n = 2048, leafSize = 512;
   double eps = 1e-10;
   char data = 'Z';
+  matrix_kernel::Kernel kernel;
 };
 
 static inline long long blrTreeLevels(long long order, long long leafSize) {
@@ -686,6 +669,7 @@ static inline BlrOptions parseBlrArguments(int argc, char* argv[],
   std::size_t positional = 0;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
+    if (options.kernel.parseArgument(arg)) continue;
     const auto equals = arg.find('=');
     if (equals == std::string_view::npos && positional == keys.size())
       throw std::invalid_argument("Too many positional BLR arguments");
@@ -751,8 +735,6 @@ static inline bool runBlrBenchmark(const BlrOptions& options, std::string_view b
       solver(solverHandle, cusolverDnDestroy);
   checkSolver(cusolverDnSetStream(solver.get(), stream.get()), "cusolverDnSetStream");
 
-  Helmholtz3D eval(4., 1.E0);
-
   std::vector<Point> body(Nbody);
   std::vector<T> Xbody(Nbody);
   std::vector<Cell> cells(ncells);
@@ -798,7 +780,7 @@ static inline bool runBlrBenchmark(const BlrOptions& options, std::string_view b
     const long long rows = leafOffsets[i + 1] - leafOffsets[i];
     for (long long j = 0; j < Nleaf; ++j, tile += blockedA.tileSize()) {
       const long long cols = leafOffsets[j + 1] - leafOffsets[j];
-      gen_matrix(eval, rows, cols, body.data() + leafOffsets[i], body.data() + leafOffsets[j],
+      gen_matrix(options.kernel, rows, cols, body.data() + leafOffsets[i], body.data() + leafOffsets[j],
                  hostTile.data());
       copyRectangle(tile, blockedA.tile_rows, hostTile.data(), rows, rows, cols, cudaMemcpyHostToDevice, stream.get());
       checkCuda(cudaStreamSynchronize(stream.get()));
@@ -846,7 +828,7 @@ static inline bool runBlrBenchmark(const BlrOptions& options, std::string_view b
 
   if (mpi_rank == 0) {
     const long long denseScalars = Nbody * Nbody;
-    blr_report::problem(benchmark, mpi_size, Nbody, leaf_size, options.data);
+    blr_report::problem(benchmark, mpi_size, Nbody, leaf_size, options.data, options.kernel.name());
     blr_report::results(tolerance, [&] { blockedA.reportOptions(); }, Nleaf,
                         cellsPerRank, cellsPerRank + (remainder != 0), stats[0], stats[1], denseScalars,
                         error, maxima[1], maxima[2], maxima[0], totalSvdFlops, maxima[3]);

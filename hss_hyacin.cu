@@ -77,8 +77,8 @@ public:
 };
 
 template <class T>
-static void runBenchmark(long long Nbody, long long leaf_size, double eps, const std::string& csvPath) {
-  runHssBenchmark<DenseMatrixCustom<T>>("HSS Hyacin", Nbody, leaf_size, csvPath,
+static void runBenchmark(long long Nbody, long long leaf_size, double eps, const std::string& csvPath, const matrix_kernel::Kernel& kernel) {
+  runHssBenchmark<DenseMatrixCustom<T>>("HSS Hyacin", Nbody, leaf_size, csvPath, kernel,
     [eps](DenseMatrixCustom<T>& matrix) { matrix.eps = eps; },
     [eps](const DenseMatrixCustom<T>&) {
       hss_report::field("SVD tolerance", eps);
@@ -89,12 +89,13 @@ static void runBenchmark(int argc, char* argv[]) {
   long long Nbody = 2048, leaf_size = 512;
   double eps = 1e-10;
   std::string csvPath;
-  const char precision = parseHssArguments(argc, argv, csvPath,
+  matrix_kernel::Kernel kernel;
+  const char precision = parseHssArguments(argc, argv, csvPath, kernel,
     hssOption("N", Nbody), hssOption("leaf_size", leaf_size), hssOption("eps", eps));
   if (!std::isfinite(eps) || eps < 0.)
     throw std::invalid_argument("Require finite nonnegative tolerance");
-  if (precision == 'D') runBenchmark<double>(Nbody, leaf_size, eps, csvPath);
-  else runBenchmark<std::complex<double>>(Nbody, leaf_size, eps, csvPath);
+  if (precision == 'D') runBenchmark<double>(Nbody, leaf_size, eps, csvPath, kernel);
+  else runBenchmark<std::complex<double>>(Nbody, leaf_size, eps, csvPath, kernel);
 }
 
 } // namespace
