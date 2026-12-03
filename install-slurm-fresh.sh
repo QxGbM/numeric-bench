@@ -32,6 +32,9 @@ build_and_install() (
   rm -rf -- "$source_dir"
 )
 
+python3 -m venv "$WORK_DIR/venv"
+$WORK_DIR/venv/bin/pip3 install numpy matplotlib
+
 hyacin_dir="$WORK_DIR/hyacinth"
 mkdir -- "$hyacin_dir"
 git clone https://github.com/QxGbM/hyacinth.git "$hyacin_dir"

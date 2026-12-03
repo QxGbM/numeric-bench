@@ -38,15 +38,19 @@ def round_rank_up(rank):
 
 def fit_linear_dyadic(targets):
     """Fit alpha + beta*level + gamma*2**level above all level maxima."""
-    import numpy as np
-
     depth = len(targets)
+    if depth == 2:
+        leaf_rank, parent_rank = (max(1, rank) for rank in targets)
+        return leaf_rank, float(parent_rank - leaf_rank), 0.0
+
     constant = max(1, max(targets))
-    if depth < 3 or min(targets) == max(targets):
+    if depth == 1 or min(targets) == max(targets):
         return constant, 0.0, 0.0
 
+    import numpy as np
+
     # Use the leaf rank as the intercept and scale both other columns.
-    # Include the root in the constraints to keep its rank parameter positive.
+    # Constrain the extrapolation at the root to stay positive.
     levels = np.arange(depth + 1, dtype=float)
     dyadic = np.exp2(levels) - 1
     design = np.column_stack((np.ones_like(levels), levels / depth, dyadic / dyadic[-1]))

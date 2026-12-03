@@ -299,7 +299,8 @@ export runs outside the construction and matvec timers.
 To plot the U and V ranks and estimate fixed-rank RSVD parameters, run
 `python3 plot_hss_ranks.py ranks.csv -o ranks.png` with NumPy and Matplotlib installed.
 The script fits `alpha + beta * level + gamma * 2**level` as an upper
-envelope of the maximum U or V rank at each non-root level. It plots the
+envelope of the maximum U or V rank at each non-root level. With two non-root
+levels, it fits both maxima using `K` and `beta` with `gamma=0`. It plots the
 measured ranks and fitted integer schedule, and prints the RSVD arguments
 `K=`, `beta=`, and `gamma=` along with rank RMSE and total excess rank.
 

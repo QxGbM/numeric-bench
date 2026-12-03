@@ -1095,7 +1095,7 @@ inline void HSS<T>::evalMatVecA(DenseMatrix<T>& matA, const Cell cells[]) {
       localM[i] = A[l + 1].UColPrefixes[cend] - A[l + 1].UColPrefixes[cbegin];
       localN[i] = A[l + 1].VColPrefixes[cend] - A[l + 1].VColPrefixes[cbegin];
     }
-    matA.iterateTolerance();
+    if (l > 0) matA.iterateTolerance(); // The root has no basis to compress.
     A[l].eval(matA, &localM[0], &localN[0], Far_local[l], comm[l], prime(l), sub(l), ncclPrime(l), ncclSub(l));
   }
 }
