@@ -227,22 +227,29 @@ public:
 
 template <class T>
 class HSS {
+  struct Communicator {
+    MPI_Comm mpi;
+    ncclComm_t nccl;
+  };
+  // Entry zero borrows the benchmark's world communicators.
+  std::vector<Communicator> uniqueComms;
+  std::vector<std::array<int, 2>> levelComms;
+
+  MPI_Comm mpiComm(int index) const { return index < 0 ? MPI_COMM_NULL : uniqueComms[index].mpi; }
+  ncclComm_t ncclComm(int index) const { return index < 0 ? nullptr : uniqueComms[index].nccl; }
+
 public:
   long long levels;
   std::vector<HierarchicalComm> comm;
   std::vector<CSR> Far_local;
-  // Owned communicators, stored as prime/sub pairs by level.
-  std::vector<MPI_Comm> mpi_communicators;
-  std::vector<ncclComm_t> nccl_communicators;
-
   std::vector<HSSLevel<T>> A;
   std::pair<long long, long long> local_bodies;
 
   HSS(const std::vector<Cell>& cells, long long levels, MPI_Comm world, ncclComm_t ncclWorld);
-  MPI_Comm prime(long long level) const { return mpi_communicators[2 * level]; }
-  MPI_Comm sub(long long level) const { return mpi_communicators[2 * level + 1]; }
-  ncclComm_t ncclPrime(long long level) const { return nccl_communicators[2 * level]; }
-  ncclComm_t ncclSub(long long level) const { return nccl_communicators[2 * level + 1]; }
+  MPI_Comm prime(long long level) const { return mpiComm(levelComms[level][0]); }
+  MPI_Comm sub(long long level) const { return mpiComm(levelComms[level][1]); }
+  ncclComm_t ncclPrime(long long level) const { return ncclComm(levelComms[level][0]); }
+  ncclComm_t ncclSub(long long level) const { return ncclComm(levelComms[level][1]); }
   void evalMatVecA(DenseMatrix<T>& matA, const Cell cells[]);
   void allocRHSwork(std::vector<long long>& iwork, std::vector<T>& cwork) const;
 
@@ -795,6 +802,7 @@ inline HierarchicalComm::HierarchicalComm(const std::vector<Cell>& cells, std::v
   { long long ibegin = Mapping[i].first, iend = Mapping[i].second; Boxes.emplace_back(std::array<long long, 3>({ ibegin, iend - ibegin, lenBoxes += iend - ibegin })); }
 
   colorPrime = world_rank == p ? 0 : -1;
+  // A singleton replica group has no sub communicator.
   colorSub = lenp > 1 ? static_cast<int>(p) : -1;
 
   long long i = 0;
@@ -1020,24 +1028,50 @@ inline void HSSLevel<T>::matVecLeafHorizontalPass(T* X_io, const T* Z, T* Y,
 
 template <class T>
 inline HSS<T>::HSS(const std::vector<Cell>& cells, long long levels, MPI_Comm world, ncclComm_t ncclWorld) :
-  levels(levels), mpi_communicators(2 * (levels + 1), MPI_COMM_NULL),
-  nccl_communicators(2 * (levels + 1), nullptr), A(levels + 1) {
+  levelComms(levels + 1, {-1, -1}), levels(levels), A(levels + 1) {
   int world_rank, world_size;
   MPI_Comm_rank(world, &world_rank);
   MPI_Comm_size(world, &world_size);
+  uniqueComms.push_back({world, ncclWorld});
 
   std::vector<std::pair<long long, long long>> mapping(world_size, std::make_pair(0, 1));
   CSR Far(cells);
   for (long long i = 0ll; i <= levels; ++i) {
     comm.emplace_back(cells, mapping, Far.RowIndex.data(), Far.ColIndex.data(), world_rank);
-    const int colorPrime = comm[i].colorPrime == -1 ? MPI_UNDEFINED : comm[i].colorPrime;
-    const int colorSub = comm[i].colorSub == -1 ? MPI_UNDEFINED : comm[i].colorSub;
-    MPI_Comm_split(world, colorPrime, world_rank, &mpi_communicators[2 * i]);
-    MPI_Comm_split(world, colorSub, world_rank, &mpi_communicators[2 * i + 1]);
-    const int ncclColorPrime = comm[i].colorPrime == -1 ? NCCL_SPLIT_NOCOLOR : comm[i].colorPrime;
-    const int ncclColorSub = comm[i].colorSub == -1 ? NCCL_SPLIT_NOCOLOR : comm[i].colorSub;
-    NCCL_CHECK(ncclCommSplit(ncclWorld, ncclColorPrime, world_rank, &nccl_communicators[2 * i], nullptr));
-    NCCL_CHECK(ncclCommSplit(ncclWorld, ncclColorSub, world_rank, &nccl_communicators[2 * i + 1], nullptr));
+    const int colors[] = {comm[i].colorPrime, comm[i].colorSub};
+    int needsSplit[2]{};
+    for (int slot = 0; slot < 2; ++slot) {
+      MPI_Comm candidate;
+      MPI_Comm_split(world, colors[slot] < 0 ? MPI_UNDEFINED : colors[slot], world_rank, &candidate);
+      if (candidate == MPI_COMM_NULL) continue;
+
+      int& index = levelComms[i][slot];
+      for (int j = 0; j < static_cast<int>(uniqueComms.size()); ++j) {
+        int comparison;
+        MPI_Comm_compare(candidate, uniqueComms[j].mpi, &comparison);
+        if (comparison != MPI_IDENT && comparison != MPI_CONGRUENT) continue;
+        index = j;
+        if (comparison == MPI_CONGRUENT) MPI_Comm_free(&candidate);
+        break;
+      }
+      if (index >= 0) continue;
+
+      index = static_cast<int>(uniqueComms.size());
+      uniqueComms.push_back({candidate, nullptr});
+      needsSplit[slot] = 1;
+    }
+    if (world_size > 1) {
+      // NCCL split is collective on the parent, even on ranks using NOCOLOR.
+      int splitWorld[2];
+      MPI_Allreduce(needsSplit, splitWorld, 2, MPI_INT, MPI_MAX, world);
+      for (int slot = 0; slot < 2; ++slot) {
+        if (!splitWorld[slot]) continue;
+        ncclComm_t handle = nullptr;
+        const int color = needsSplit[slot] ? colors[slot] : NCCL_SPLIT_NOCOLOR;
+        NCCL_CHECK(ncclCommSplit(ncclWorld, color, world_rank, &handle, nullptr));
+        if (needsSplit[slot]) uniqueComms[levelComms[i][slot]].nccl = handle;
+      }
+    }
     Far_local.emplace_back(Far, comm[i].oGlobal(), comm[i].oGlobal() + comm[i].lenLocal(), comm[i].Boxes);
   }
 
@@ -1215,14 +1249,14 @@ inline double HSS<T>::solveRelErr(const T X[], const T ref[]) {
 
 template <class T>
 inline void HSS<T>::free_all_comms() {
-  for (ncclComm_t handle : nccl_communicators)
-    if (handle != nullptr)
-      NCCL_CHECK(ncclCommDestroy(handle));
-  nccl_communicators.clear();
-  for (MPI_Comm& handle : mpi_communicators)
-    if (handle != MPI_COMM_NULL)
-      MPI_Comm_free(&handle);
-  mpi_communicators.clear();
+  while (uniqueComms.size() > 1) {
+    auto& entry = uniqueComms.back();
+    NCCL_CHECK(ncclCommDestroy(entry.nccl));
+    MPI_Comm_free(&entry.mpi);
+    uniqueComms.pop_back();
+  }
+  uniqueComms.clear();
+  levelComms.clear();
 }
 
 using Point = std::array<double, 3>;
@@ -1302,6 +1336,8 @@ static inline void selectCudaDevice(MPI_Comm world) {
 }
 
 static inline ncclComm_t bootstrapNccl(MPI_Comm world) {
+  if (setenv("NCCL_RUNTIME_CONNECT", "0", 1) != 0)
+    throw std::runtime_error("Could not set NCCL_RUNTIME_CONNECT");
   int rank, size;
   MPI_Comm_rank(world, &rank);
   MPI_Comm_size(world, &size);

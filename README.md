@@ -273,9 +273,12 @@ passed to its batched solver. Tiles that bypass factorization contribute zero.
 `hss_cusolver.app` constructs a real or complex FP64 HSS representation from a distributed
 dense Helmholtz matrix and compares its matvec against the dense reference. It
 uses MPI processes with NCCL GPU communication; local MPI ranks select GPUs from
-`CUDA_VISIBLE_DEVICES` in round-robin order. Each active local MPI process must
-use a distinct physical GPU; launching more active local processes than visible
-GPUs with a shared device list is rejected by NCCL.
+`CUDA_VISIBLE_DEVICES` in round-robin order. HSS sets `NCCL_RUNTIME_CONNECT=0`
+before initialization so NCCL connects peers during setup. Tree levels reuse
+communicators with the same membership and rank order. Single-rank subgroups
+skip NCCL creation. Prime groups retain an NCCL handle at every size. To share a GPU
+between ranks, set `NCCL_MULTI_RANK_GPU_ENABLE=1` in the launch environment
+when using an NCCL version that supports it.
 
 ```
 CUDA_VISIBLE_DEVICES=0,1 mpiexec -n 2 ./build/hss_cusolver.app N=2048 leaf_size=512 eps=1e-10 data=D
