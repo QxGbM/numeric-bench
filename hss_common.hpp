@@ -1277,7 +1277,11 @@ static inline void gen_matrix(const Evaluate& evaluate, long long m, long long n
                               const Point* bi, const Point* bj, T* Aij) {
   for (long long j = 0; j < n; ++j)
     for (long long i = 0; i < m; ++i) {
-      const double distance = std::hypot(bi[i][0] - bj[j][0], bi[i][1] - bj[j][1], bi[i][2] - bj[j][2]);
+      const double diff_x = bi[i][0] - bj[j][0];
+      const double diff_y = bi[i][1] - bj[j][1];
+      const double diff_z = bi[i][2] - bj[j][2];
+      const double xy2 = std::fma(diff_y, diff_y, diff_x * diff_x);
+      const double distance = std::sqrt(std::fma(diff_z, diff_z, xy2));
       if constexpr (std::is_same_v<T, double>)
         Aij[i + j * m] = matrix_kernel::evaluateReal(evaluate, distance);
       else

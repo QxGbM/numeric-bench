@@ -225,7 +225,8 @@ template <class T> struct matrix_generator {
             double diff_x = bodies[i_loc] - pt_j[0];
             double diff_y = bodies[i_loc + int64_t(1)] - pt_j[1];
             double diff_z = bodies[i_loc + int64_t(2)] - pt_j[2];
-            double d = std::hypot(diff_x, diff_y, diff_z);
+            const double xy2 = std::fma(diff_y, diff_y, diff_x * diff_x);
+            const double d = std::sqrt(std::fma(diff_z, diff_z, xy2));
             int64_t k = (i + y) + (j + x) * int64_t(lda);
             if constexpr (benchmark_is_complex<T>)
               A[k] = benchmark_from_complex<T>(std::complex<double>(evaluate(d)));
