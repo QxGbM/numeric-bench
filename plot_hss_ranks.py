@@ -1,4 +1,4 @@
-"""Plot an HSS rank CSV and estimate fixed-rank RSVD parameters."""
+"""Fit fixed-rank RSVD parameters from an HSS rank CSV and optionally plot them."""
 
 import argparse
 import csv
@@ -86,14 +86,11 @@ def print_rank_fit(targets, schedule):
     print(f"  sum excess ranks: {sum(rank - target for rank, target in zip(schedule, targets))}")
 
 
-def print_linear_dyadic_fit(targets):
-    leaf_rank, beta, gamma = fit_linear_dyadic(targets)
-    schedule = linear_dyadic_schedule(leaf_rank, beta, gamma, len(targets))
+def print_linear_dyadic_fit(targets, schedule, leaf_rank, beta, gamma):
     print("Maximum fit (linear plus dyadic)")
     print(f"  RSVD arguments:   K={leaf_rank} beta={beta!r} gamma={gamma!r}")
     print(f"  Alpha:            {leaf_rank - gamma!r}")
     print_rank_fit(targets, schedule)
-    return schedule
 
 
 def plot_ranks(ranks, schedule, output):
@@ -126,23 +123,30 @@ def plot_ranks(ranks, schedule, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("csv", type=Path, help="CSV exported by an HSS benchmark")
-    parser.add_argument("-o", "--output", type=Path, help="PNG path (default: <CSV stem>.png)")
+    parser.add_argument("config", nargs="?", type=Path, help="Write the fitted model for hss_rsvd.app")
+    parser.add_argument("-o", "--output", type=Path, help="Write a rank scatter plot to this PNG path")
     args = parser.parse_args()
-    output = args.output if args.output is not None else args.csv.with_suffix(".png")
-    if output.resolve() == args.csv.resolve():
-        parser.error("The PNG output must differ from the input CSV")
+    paths = [path.resolve() for path in (args.csv, args.config, args.output) if path is not None]
+    if len(set(paths)) != len(paths):
+        parser.error("The input CSV and requested outputs must use distinct paths")
 
     try:
         ranks = read_ranks(args.csv)
         maxima = [max(rank for pair in pairs for rank in pair) for pairs in ranks]
         print("Measured maxima:   ", ", ".join(map(str, maxima)))
-        schedule = print_linear_dyadic_fit(maxima)
-        plot_ranks(ranks, schedule, output)
+        leaf_rank, beta, gamma = fit_linear_dyadic(maxima)
+        schedule = linear_dyadic_schedule(leaf_rank, beta, gamma, len(maxima))
+        print_linear_dyadic_fit(maxima, schedule, leaf_rank, beta, gamma)
+        if args.config is not None:
+            args.config.write_text(f"K={leaf_rank}\nbeta={beta!r}\ngamma={gamma!r}\n", encoding="utf-8")
+            print(f"RSVD config: {args.config}")
+        if args.output is not None:
+            plot_ranks(ranks, schedule, args.output)
+            print(f"Scatter plot: {args.output}")
     except ImportError as error:
-        parser.exit(1, f"Matplotlib is required to save the plot ({error})\n")
+        parser.exit(1, f"Missing Python dependency: {error}\n")
     except (ValueError, KeyError, OSError, csv.Error) as error:
         parser.exit(1, f"{error}\n")
-    print(f"Scatter plot: {output}")
 
 
 if __name__ == "__main__":

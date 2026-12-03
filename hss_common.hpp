@@ -1371,10 +1371,16 @@ static inline void parseHssValue(std::string_view text, T& value) {
   if (consumed != input.size()) throw std::invalid_argument("Invalid numeric argument: " + input);
 }
 
-static inline void parseHssValue(std::string_view text, std::optional<double>& value) {
-  double parsed;
+template <class T>
+static inline void parseHssValue(std::string_view text, std::optional<T>& value) {
+  T parsed;
   parseHssValue(text, parsed);
   value = parsed;
+}
+
+static inline void parseHssValue(std::string_view text, std::string& value) {
+  if (text.empty()) throw std::invalid_argument("Expected a nonempty argument value");
+  value = text;
 }
 
 template <class... T>

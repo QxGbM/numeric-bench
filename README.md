@@ -297,7 +297,7 @@ binary tree. The root has ranks `0,0` because it has no U or V basis. The
 export runs outside the construction and matvec timers.
 
 To plot the U and V ranks and estimate fixed-rank RSVD parameters, run
-`python3 plot_hss_ranks.py ranks.csv -o ranks.png` with Matplotlib installed.
+`python3 plot_hss_ranks.py ranks.csv -o ranks.png` with NumPy and Matplotlib installed.
 The script fits `alpha + beta * level + gamma * 2**level` as an upper
 envelope of the maximum U or V rank at each non-root level. It plots the
 measured ranks and fitted integer schedule, and prints the RSVD arguments
@@ -387,6 +387,20 @@ The rank at level `L` is `ceil(alpha + beta * L + gamma * 2**L)`, with
 `beta` defaults to `0.15 * K` and `gamma` to 0. Both can have either sign
 as long as every computed rank is positive. RSVD reports the three model
 coefficients and keeps the base class's `eps` field unused.
+
+To fit the schedule from a fixed-accuracy run and pass it to RSVD in the same
+Slurm allocation, use the same matrix and tree settings for both runs.
+
+```sh
+mpiexec ./build/hss_hyacin.app N=8192 eps=1e-2 csv=ranks_N8192_e1e-2.csv
+python3 plot_hss_ranks.py ranks_N8192_e1e-2.csv ranks_N8192_e1e-2.config
+mpiexec ./build/hss_rsvd.app N=8192 config=ranks_N8192_e1e-2.config
+```
+
+The optional second Python argument writes `K`, `beta`, and `gamma` as
+`key=value` lines. MPI rank 0 reads the config and broadcasts the values. Use
+`config=` in place of the corresponding command-line parameters. Pass
+`-o ranks.png` if you also want a plot. Matplotlib is only needed for plotting.
 
 RSVD calls `cusolverDnXgesvdr` with `jobu=N`, `jobvt=S` on the original block
 shape, including wide blocks. It preserves the input and computes the compact

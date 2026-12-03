@@ -1,6 +1,53 @@
 #include <hss_common.hpp>
 
+#include <array>
+
 namespace {
+
+static std::array<double, 3> readRankConfig(const std::string& path) {
+  int rank;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  std::array<double, 3> coefficients{};
+  if (rank == 0) {
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("Cannot open RSVD config: " + path);
+    constexpr std::array<std::string_view, 3> keys{"K", "beta", "gamma"};
+    std::array<bool, 3> seen{};
+    const auto trim = [](std::string_view value) {
+      constexpr std::string_view whitespace = " \t\r";
+      const auto first = value.find_first_not_of(whitespace);
+      return first == std::string_view::npos ? std::string_view{} :
+        value.substr(first, value.find_last_not_of(whitespace) - first + 1);
+    };
+    std::string line;
+    while (std::getline(input, line)) {
+      const auto entry = trim(std::string_view(line).substr(0, line.find('#')));
+      if (entry.empty()) continue;
+      const auto equals = entry.find('=');
+      const auto key = trim(entry.substr(0, equals));
+      const auto found = std::find(keys.begin(), keys.end(), key);
+      if (equals == std::string_view::npos || found == keys.end())
+        throw std::invalid_argument("Invalid entry in RSVD config " + path + ": " + line);
+      const auto index = static_cast<size_t>(found - keys.begin());
+      if (seen[index])
+        throw std::invalid_argument("Duplicate key in RSVD config " + path + ": " + std::string(key));
+      const auto value = trim(entry.substr(equals + 1));
+      if (key == "K") {
+        int leafRank;
+        parseHssValue(value, leafRank);
+        coefficients[index] = leafRank; // An int fits exactly in the broadcast's double array.
+      } else {
+        parseHssValue(value, coefficients[index]);
+      }
+      seen[index] = true;
+    }
+    if (input.bad()) throw std::runtime_error("Cannot read RSVD config: " + path);
+    if (std::find(seen.begin(), seen.end(), false) != seen.end())
+      throw std::invalid_argument("RSVD config requires K, beta, and gamma: " + path);
+  }
+  MPI_Bcast(coefficients.data(), coefficients.size(), MPI_DOUBLE, 0, MPI_COMM_WORLD);
+  return coefficients;
+}
 
 template <class T>
 class DenseMatrixCustom : public DenseMatrix<T> {
@@ -128,14 +175,24 @@ static void runBenchmark(long long Nbody, long long leaf_size, int rank_leaves, 
 
 static void runBenchmark(int argc, char* argv[]) {
   long long Nbody = 2048, leaf_size = 512;
-  int rank_leaves = 200, oversampling = 0, power_iters = 0;
-  std::optional<double> beta;
-  double gamma = 0.;
-  std::string csvPath;
+  int oversampling = 0, power_iters = 0;
+  std::optional<int> leafRankOption;
+  std::optional<double> beta, gammaOption;
+  std::string csvPath, configPath;
   matrix_kernel::Kernel kernel;
   const char precision = parseHssArguments(argc, argv, csvPath, kernel,
-    hssOption("N", Nbody), hssOption("leaf_size", leaf_size), hssOption("K", rank_leaves), hssOption("oversampling", oversampling),
-    hssOption("piters", power_iters), hssOption("beta", beta), hssOption("gamma", gamma));
+    hssOption("N", Nbody), hssOption("leaf_size", leaf_size), hssOption("K", leafRankOption), hssOption("oversampling", oversampling),
+    hssOption("piters", power_iters), hssOption("beta", beta), hssOption("gamma", gammaOption), hssOption("config", configPath));
+  int rank_leaves = leafRankOption.value_or(200);
+  double gamma = gammaOption.value_or(0.);
+  if (!configPath.empty()) {
+    if (leafRankOption || beta || gammaOption)
+      throw std::invalid_argument("Use config= without K=, beta=, or gamma=");
+    const auto [configK, configBeta, configGamma] = readRankConfig(configPath);
+    rank_leaves = static_cast<int>(configK);
+    beta = configBeta;
+    gamma = configGamma;
+  }
   if (rank_leaves <= 0 || oversampling < 0 || power_iters < 0)
     throw std::invalid_argument("Require positive K and nonnegative oversampling and piters");
   if ((beta && !std::isfinite(*beta)) || !std::isfinite(gamma))
