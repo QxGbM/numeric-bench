@@ -1,9 +1,13 @@
 #!/bin/sh
-set -eu
+#SBATCH --job-name=hyacin-setup # Job name
+#SBATCH --time=01:00:00         # Time limit
+#SBATCH --gpus=2                # Number of GPUs
+#SBATCH --ntasks=2              # Number of processes 
+set -euf
 
-# Load the nvhpc-hpcx module before running this script.
-export WORK_DIR="${WORK_DIR:-$HOME/gh200_libs}"
-export TARGET_SM="${TARGET_SM:-90}"
+module load nvhpc-hpcx/26.11
+export WORK_DIR="${WORK_DIR:-$HOME/gb200_experiments}"
+export TARGET_SM="${TARGET_SM:-100}"
 export MAKE_FLAGS="${MAKE_FLAGS:--j}"
 
 mkdir -p -- "$WORK_DIR"
@@ -22,7 +26,6 @@ build_and_install() (
     -DCMAKE_CUDA_HOST_COMPILER="$host_compiler" \
     -DCMAKE_CUDA_ARCHITECTURES="$TARGET_SM"
   # Split MAKE_FLAGS on whitespace without expanding filename patterns.
-  set -f
   set -- $MAKE_FLAGS
   make -C "$build_dir" "$@"
   cmake --install "$build_dir"
@@ -50,4 +53,22 @@ git clone https://github.com/ecrc/kblas-gpu.git "$kblas_dir"
 build_and_install "$kblas_dir"
 
 printf 'Dependencies installed in %s\n' "$install_prefix"
-set +eu
+benches_dir="$WORK_DIR/numeric-bench"
+mkdir -- "$benches_dir"
+git clone https://github.com/QxGbM/numeric-bench.git "$benches_dir"
+benches_build_dir="$benches_dir/build"
+cmake -S "$benches_dir" -B "$benches_build_dir" -G "Unix Makefiles" \
+  -DCMAKE_BUILD_TYPE="Release" \
+  -DCMAKE_INSTALL_PREFIX="$install_prefix" \
+  -DCMAKE_PREFIX_PATH="$install_prefix" \
+  -DCMAKE_CXX_COMPILER="$host_compiler" \
+  -DCMAKE_CUDA_HOST_COMPILER="$host_compiler" \
+  -DCMAKE_CUDA_ARCHITECTURES="$TARGET_SM"
+
+set -- $MAKE_FLAGS
+make -C "$benches_build_dir" "$@"
+
+mpiexec "$benches_build_dir/bootstrap_check.app"
+ctest --test-dir "$benches_build_dir" --output-on-failure
+
+set +euf
