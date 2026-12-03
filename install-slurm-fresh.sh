@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash -l
 #SBATCH --job-name=hyacin-setup # Job name
 #SBATCH --time=01:00:00         # Time limit
 #SBATCH --gpus=2                # Number of GPUs
