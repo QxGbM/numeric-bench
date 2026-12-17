@@ -13,9 +13,9 @@ template <class T, class R> inline void run(char precision, double eps, int64_t 
   LIBRARY_CHECK(cudaMemcpy(dA, matA.data(), M * N * sizeof(T), cudaMemcpyHostToDevice));
 
   hyacinHandle_t handle{};
-  hyacinCreate(&handle);
+  hyacinCreate(&handle); handle.logger = stdout;
   int32_t rank = hyacinTsvdFitSegmentN(&handle, eps, 'N', M, N, K, dA, M, dS, dV, N, M, hyacin_prec<T>());
-  hyacinSync_TimerSegments(&handle, nullptr, 0);
+  hyacinSync_TimerSegments(&handle, nullptr, 0); handle.logger = nullptr;
 
   for (int32_t run = 0; run < kernel_runs; ++run)
     rank = hyacinTsvdFitSegmentN(&handle, eps, 'N', M, N, K, dA, M, dS, dV, N, M, hyacin_prec<T>());
@@ -31,9 +31,10 @@ template <class T, class R> inline void run(char precision, double eps, int64_t 
 
   kernel_time /= double(kernel_runs);
   const double flops = randomized_svd_flops(double(M), double(N), double(rank), 0., benchmark_flop_factor<T>);
+  const double distribute_time = segment_ms[0] / double(kernel_runs), replicate_time = segment_ms[1] / double(kernel_runs);
 
-  printf("%c-SVD [M=%ld,N=%ld,K=%ld] [kernel=%s] [eps=%.1le] [err=%.12le] [rank=%d] [kernel_time=%lf ms] [flops=%.6le] [%lf GFlops]\n",
-    precision, M, N, K, kernel.name(), eps, err, rank, kernel_time, flops, (1.e-6 * flops) / kernel_time);
+  printf("%c-SVD [M=%ld,N=%ld,K=%ld] [kernel=%s] [eps=%.1le] [err=%.12le] [rank=%d] [kernel_time=%lf ms] [gram(dist)_time=%lf ms] [rrfac(replicate)_time=%lf ms] [flops=%.6le] [%lf GFlops]\n",
+    precision, M, N, K, kernel.name(), eps, err, rank, kernel_time, distribute_time, replicate_time, flops, (1.e-6 * flops) / kernel_time);
 }
 
 int32_t main(int32_t argc, char* argv[]) try {
